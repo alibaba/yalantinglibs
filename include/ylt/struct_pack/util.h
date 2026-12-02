@@ -249,18 +249,16 @@ template class vector_thief<decltype(&std::vector<char>::_Mypair),
                             &std::vector<char>::_Mypair>;
 #endif
 
-template <typename ch>
-inline void resize(std::vector<ch> &raw_vec, std::size_t sz) {
+inline void resize(std::vector<char> &vec, std::size_t sz) {
 #if defined(__SANITIZE_ADDRESS__) || struct_pack_has_feature(address_sanitizer)
-  raw_vec.resize(sz);
+  vec.resize(sz);
 #elif defined(__GLIBCXX__) ||                                     \
     (defined(_LIBCPP_VERSION) && defined(_LIBCPP_HAS_NO_ASAN)) || \
     defined(_MSVC_STL_VERSION)
-  std::vector<char> &vec = *reinterpret_cast<std::vector<char> *>(&raw_vec);
-  vec.reserve(sz * sizeof(ch));
-  vector_set_length_hacker(vec, sz * sizeof(ch));
+  vec.reserve(sz);
+  vector_set_length_hacker(vec, sz);
 #else
-  raw_vec.resize(sz);
+  vec.resize(sz);
 #endif
 }
 #endif

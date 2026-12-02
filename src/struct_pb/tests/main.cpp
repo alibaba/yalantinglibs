@@ -551,6 +551,29 @@ TEST_CASE("test NestOneofMsg ") {
 }
 #endif
 
+TEST_CASE("test packed fixed vectors and char buffer") {
+  const stpb::RepeatIguanaTypeMsg expected{
+      {{-1}, {2}}, {{-3}, {4}},  {{5}, {6}},
+      {{7}, {8}},  {{-9}, {10}}, {{-11}, {12}},
+  };
+  std::string encoded;
+  iguana::to_pb(expected, encoded);
+
+  std::vector<char> buffer;
+  iguana::to_pb(expected, buffer);
+  const std::string_view bytes(buffer.data(), buffer.size());
+  CHECK(bytes == encoded);
+
+  stpb::RepeatIguanaTypeMsg decoded{};
+  iguana::from_pb(decoded, bytes);
+  CHECK(decoded.repeated_sint32 == expected.repeated_sint32);
+  CHECK(decoded.repeated_sint64 == expected.repeated_sint64);
+  CHECK(decoded.repeated_fixed32 == expected.repeated_fixed32);
+  CHECK(decoded.repeated_fixed64 == expected.repeated_fixed64);
+  CHECK(decoded.repeated_sfixed32 == expected.repeated_sfixed32);
+  CHECK(decoded.repeated_sfixed64 == expected.repeated_sfixed64);
+}
+
 struct point_t PUBLIC(point_t) {
   point_t() = default;
   point_t(int a, double b) : x(a), y(b) {}

@@ -501,6 +501,13 @@ void SetRepeatIguanaTypeMsg(const stpb::RepeatIguanaTypeMsg& st,
 
 void CheckRepeatIguanaTypeMsg(const stpb::RepeatIguanaTypeMsg& st,
                               const pb::RepeatIguanaTypeMsg& msg) {
+  REQUIRE(st.repeated_sint32.size() == msg.repeated_sint32_size());
+  REQUIRE(st.repeated_sint64.size() == msg.repeated_sint64_size());
+  REQUIRE(st.repeated_fixed32.size() == msg.repeated_fixed32_size());
+  REQUIRE(st.repeated_fixed64.size() == msg.repeated_fixed64_size());
+  REQUIRE(st.repeated_sfixed32.size() == msg.repeated_sfixed32_size());
+  REQUIRE(st.repeated_sfixed64.size() == msg.repeated_sfixed64_size());
+
   for (size_t i = 0; i < st.repeated_sint32.size(); ++i) {
     CHECK(st.repeated_sint32[i].val == msg.repeated_sint32(i));
   }
