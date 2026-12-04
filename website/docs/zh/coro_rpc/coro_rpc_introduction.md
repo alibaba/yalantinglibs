@@ -55,7 +55,7 @@ Lazy<void> test_client() {
   coro_rpc_client client;
   co_await client.connect("localhost", /*port =*/"9000");
   auto r = co_await client.call<echo>("hello coro_rpc"); //传参数调用rpc函数
-  std::cout << r.result.value() << "\n"; //will print "hello coro_rpc"
+  std::cout << r.value() << "\n"; //will print "hello coro_rpc"
 }
 
 int main() {
@@ -195,7 +195,7 @@ Lazy<void> say_hello(){
   co_await client.connect("localhost", /*port =*/"9000");
   while (true){
     auto r = co_await client.call<echo>("hello coro_rpc");
-    assert(r.result.value() == "hello coro_rpc");
+    assert(r.value() == "hello coro_rpc");
   }
 }
 ```
