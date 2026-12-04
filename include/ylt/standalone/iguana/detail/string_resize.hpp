@@ -117,14 +117,17 @@ template class vector_thief<decltype(&std::vector<char>::_Mypair),
 
 template <typename ch>
 inline void resize(std::vector<ch> &raw_vec, std::size_t sz) {
+  raw_vec.resize(sz);
+}
+
+inline void resize(std::vector<char> &vec, std::size_t sz) {
 #if defined(__GLIBCXX__) ||                                       \
     (defined(_LIBCPP_VERSION) && defined(_LIBCPP_HAS_NO_ASAN)) || \
     defined(_MSVC_STL_VERSION)
-  std::vector<char> &vec = *reinterpret_cast<std::vector<char> *>(&raw_vec);
   vec.reserve(sz);
   vector_set_length_hacker(vec, sz);
 #else
-  raw_vec.resize(sz);
+  vec.resize(sz);
 #endif
 }
 #endif
