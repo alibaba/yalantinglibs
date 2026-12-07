@@ -14,7 +14,10 @@
  * limitations under the License.
  */
 #include <cstdint>
+#include <system_error>
 #include <ylt/struct_pack.hpp>
+
+#include "asio/error.hpp"
 #pragma once
 namespace coro_rpc {
 enum class errc : uint16_t {
@@ -76,6 +79,12 @@ inline constexpr std::string_view make_error_message(errc ec) noexcept {
     default:
       return "unknown user-defined error";
   }
+}
+// Errors that indicate an expected connection shutdown (orderly peer close or
+// a locally canceled operation) rather than a transport failure.
+inline bool is_expected_close_error(const std::error_code &ec) noexcept {
+  return ec == asio::error::eof || ec == asio::error::operation_aborted ||
+         ec == std::errc::operation_canceled;
 }
 struct err_code {
  public:
