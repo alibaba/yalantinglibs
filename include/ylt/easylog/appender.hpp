@@ -285,7 +285,12 @@ class appender {
   }
 
   void write(record_t &&r) {
-    queue_.enqueue(std::move(r));
+    {
+      // Publish the record under the waiter's mutex so the notification
+      // cannot land between the predicate check and the wait.
+      std::lock_guard guard(que_mtx_);
+      queue_.enqueue(std::move(r));
+    }
     cnd_.notify_one();
   }
 
