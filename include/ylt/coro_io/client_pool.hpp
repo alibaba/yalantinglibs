@@ -484,7 +484,9 @@ class client_pool : public std::enable_shared_from_this<
       T op, typename client_t::config& client_config) {
     // return type: Lazy<expected<T::returnType,std::errc>>
     ELOG_TRACE << "try send request to " << host_name_;
-    auto [client, status] = co_await get_client(client_config);
+    auto client_and_status = co_await get_client(client_config);
+    auto& client = client_and_status.first;
+    const auto status = client_and_status.second;
     watcher<uint64_t, std::memory_order_relaxed> w(inusing_client_cnt_);
     watcher<uint64_t, std::memory_order_release> w2(parallel_request_cnt_);
     if (!client) {
@@ -649,7 +651,9 @@ class client_pool : public std::enable_shared_from_this<
       typename client_t::config& client_config) {
     // return type: Lazy<expected<T::returnType,std::errc>>
     ELOG_TRACE << "try send request to " << endpoint;
-    auto [client, status] = co_await get_client(client_config);
+    auto client_and_status = co_await get_client(client_config);
+    auto& client = client_and_status.first;
+    const auto status = client_and_status.second;
     if (!client) {
       if (status == std::errc::operation_canceled) {
         ELOG_DEBUG << "client pool of " << endpoint
