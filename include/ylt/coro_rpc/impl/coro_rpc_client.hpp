@@ -1179,6 +1179,9 @@ class coro_rpc_client {
     co_return reset_ok;
   }
   static bool is_ok(coro_rpc::err_code ec) noexcept { return !ec; }
+  static bool is_canceled(coro_rpc::err_code ec) noexcept {
+    return ec == errc::operation_canceled;
+  }
 
   template <typename Socket>
   [[nodiscard]] async_simple::coro::Lazy<coro_rpc::err_code> connect_impl(
@@ -1221,6 +1224,11 @@ class coro_rpc_client {
       std::tie(ec, results) = co_await coro_io::async_resolve(
           control_->executor_, config_.host, config_.port);
       if (ec) {
+        if (is_expected_close_error(ec)) {
+          ELOG_DEBUG << "client_id " << config_.client_id
+                     << " async_resolve canceled on shutdown";
+          co_return errc::operation_canceled;
+        }
         ELOG_WARN << "client_id " << config_.client_id << " async_resolve "
                   << config_.host << " failed: " << ec.message();
         co_return errc::not_connected;
@@ -1250,6 +1258,11 @@ class coro_rpc_client {
       co_return errc::timed_out;
     }
     else if (ec) {
+      if (is_expected_close_error(ec)) {
+        ELOG_DEBUG << "client_id " << config_.client_id
+                   << " connect canceled on shutdown";
+        co_return errc::operation_canceled;
+      }
       ELOG_WARN << "client_id " << config_.client_id << " connect to "
                 << config_.host << ":" << config_.port
                 << " failed: " << ec.message();
@@ -1676,7 +1689,7 @@ class coro_rpc_client {
           header, std::string_view{buffer, buffer + sizeof(buffer)});
       assert(!ec);
       if (ret.first) {
-        if (ret.first != asio::error::eof) {
+        if (!is_expected_close_error(ret.first)) {
           ELOG_ERROR << "read rpc head failed, error msg:"
                      << ret.first.message()
                      << ". close the socket.value=" << ret.first.value()
@@ -2128,6 +2141,12 @@ class coro_rpc_client {
       close();
       if (control_->is_timeout_) {
         co_return rpc_error{errc::timed_out};
+      }
+      else if (is_expected_close_error(ret.first)) {
+        ELOG_DEBUG << "write canceled: " << ret.first.message()
+                   << ", client_id: " << config_.client_id
+                   << ", request ID: " << id;
+        co_return rpc_error{errc::operation_canceled, ret.first.message()};
       }
       else {
         ELOG_ERROR << "write error: " << ret.first.value() << ", "

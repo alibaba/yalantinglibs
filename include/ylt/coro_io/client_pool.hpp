@@ -36,6 +36,7 @@
 #include <shared_mutex>
 #include <string_view>
 #include <system_error>
+#include <tuple>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -118,7 +119,8 @@ class client_pool : public std::enable_shared_from_this<
     return std::chrono::milliseconds{static_cast<int64_t>(e(r) * ms.count())};
   }
 
-  static async_simple::coro::Lazy<std::pair<bool, std::chrono::milliseconds>>
+  static async_simple::coro::Lazy<
+      std::tuple<bool, std::chrono::milliseconds, std::errc>>
   reconnect_impl(std::unique_ptr<client_t>& client,
                  std::shared_ptr<client_pool>& self) {
     auto pre_time_point = std::chrono::steady_clock::now();
@@ -146,6 +148,12 @@ class client_pool : public std::enable_shared_from_this<
     auto result = co_await client->connect(self->host_name_, eps_raw_ptr);
 
     bool ok = client_t::is_ok(result);
+    std::errc status{};
+    if constexpr (requires { client_t::is_canceled(result); }) {
+      if (!ok && client_t::is_canceled(result)) {
+        status = std::errc::operation_canceled;
+      }
+    }
     if (dns_cache_update_duration.count() >= 0) {
       if ((!ok &&
            (eps_raw_ptr != &eps))  // use cache but request failed, clear cache
@@ -176,10 +184,10 @@ class client_pool : public std::enable_shared_from_this<
                << "is success:" << ok
                << ", cost time: " << cost_time / std::chrono::milliseconds{1}
                << "ms";
-    co_return std::pair{ok, cost_time};
+    co_return std::tuple{ok, cost_time, status};
   }
 
-  static async_simple::coro::Lazy<void> reconnect(
+  static async_simple::coro::Lazy<std::errc> reconnect(
       std::unique_ptr<client_t>& client, std::weak_ptr<client_pool> watcher) {
     using namespace std::chrono_literals;
     std::shared_ptr<client_pool> self = watcher.lock();
@@ -189,10 +197,17 @@ class client_pool : public std::enable_shared_from_this<
                  << client->get_host() << ":" << client->get_port()
                  << "}, try count:" << i + 1 << "max retry limit:"
                  << self->pool_config_.connect_retry_count;
-      auto [ok, cost_time] = co_await reconnect_impl(client, self);
+      auto [ok, cost_time, status] = co_await reconnect_impl(client, self);
       if (ok) {
         ELOG_TRACE << "reconnect client{" << client.get() << "} success";
-        co_return;
+        co_return std::errc{};
+      }
+      if (status == std::errc::operation_canceled) {
+        // The executor is shutting down, retrying is useless.
+        ELOG_DEBUG << "reconnect client{" << client.get()
+                   << "} canceled. stop retry.";
+        client = nullptr;
+        co_return std::errc::operation_canceled;
       }
       ELOG_TRACE << "reconnect client{" << client.get()
                  << "} failed. If client close:{" << client->has_closed()
@@ -205,6 +220,12 @@ class client_pool : public std::enable_shared_from_this<
       self = watcher.lock();
       ++i;
     } while (self && i < self->pool_config_.connect_retry_count);
+    if (!self) {
+      ELOG_DEBUG << "client pool is destroyed, stop reconnect client{"
+                 << client.get() << "}";
+      client = nullptr;
+      co_return std::errc::operation_canceled;
+    }
     ELOG_WARN << "reconnect client{" << client.get() << "},host:{"
               << client->get_host() << ":" << client->get_port()
               << "} out of max limit, stop retry. connect failed";
@@ -212,6 +233,7 @@ class client_pool : public std::enable_shared_from_this<
     client = nullptr;
     alive_detect(std::move(config_copy), std::move(self)).start([](auto&&) {
     });
+    co_return std::errc::connection_refused;
   }
 
   static async_simple::coro::Lazy<void> alive_detect(
@@ -241,13 +263,18 @@ class client_pool : public std::enable_shared_from_this<
       constexpr uint32_t max_detect_count = 4;
       uint32_t detect_count = 0;
       while (true) {
-        auto [ok, cost_time] = co_await reconnect_impl(client, self);
+        auto [ok, cost_time, status] = co_await reconnect_impl(client, self);
         if (ok) {
           ELOG_TRACE << "reconnect client{" << client.get()
                      << "} success. stop alive detect.";
           self->collect_free_client(std::move(client));
           self->is_alive_ =
               true; /*if client close(), we still mark it as alive*/
+          co_return;
+        }
+        if (status == std::errc::operation_canceled) {
+          ELOG_DEBUG << "alive detect canceled, stop detect client{"
+                     << client.get() << "}";
           co_return;
         }
         if (self->is_alive_) {
@@ -310,9 +337,10 @@ class client_pool : public std::enable_shared_from_this<
     }
   };
 
-  async_simple::coro::Lazy<std::unique_ptr<client_t>> get_client(
-      const typename client_t::config& client_config) {
+  async_simple::coro::Lazy<std::pair<std::unique_ptr<client_t>, std::errc>>
+  get_client(const typename client_t::config& client_config) {
     std::unique_ptr<client_t> client;
+    std::errc status{};
     free_clients_.try_dequeue(client);
     if (!client) {
       short_connect_clients_.try_dequeue(client);
@@ -323,14 +351,15 @@ class client_pool : public std::enable_shared_from_this<
       if (!client->init_config(client_config))
         AS_UNLIKELY {
           ELOG_ERROR << "init client config failed.";
-          co_return nullptr;
+          client = nullptr;
+          co_return std::pair{std::move(client), std::errc::not_connected};
         }
-      co_await reconnect(client, this->weak_from_this());
+      status = co_await reconnect(client, this->weak_from_this());
     }
     else {
       ELOG_TRACE << "get free client{" << client.get() << "}. from queue";
     }
-    co_return std::move(client);
+    co_return std::pair{std::move(client), status};
   }
 
   void enqueue(
@@ -455,10 +484,17 @@ class client_pool : public std::enable_shared_from_this<
       T op, typename client_t::config& client_config) {
     // return type: Lazy<expected<T::returnType,std::errc>>
     ELOG_TRACE << "try send request to " << host_name_;
-    auto client = co_await get_client(client_config);
+    auto client_and_status = co_await get_client(client_config);
+    auto& client = client_and_status.first;
+    const auto status = client_and_status.second;
     watcher<uint64_t, std::memory_order_relaxed> w(inusing_client_cnt_);
     watcher<uint64_t, std::memory_order_release> w2(parallel_request_cnt_);
     if (!client) {
+      if (status == std::errc::operation_canceled) {
+        ELOG_DEBUG << "client pool of " << host_name_
+                   << " is stopping, cancel request.";
+        co_return return_type<T>{ylt::unexpect, std::errc::operation_canceled};
+      }
       ELOG_WARN << "send request to " << host_name_
                 << " failed. connection refused.";
       co_return return_type<T>{ylt::unexpect, std::errc::connection_refused};
@@ -615,8 +651,15 @@ class client_pool : public std::enable_shared_from_this<
       typename client_t::config& client_config) {
     // return type: Lazy<expected<T::returnType,std::errc>>
     ELOG_TRACE << "try send request to " << endpoint;
-    auto client = co_await get_client(client_config);
+    auto client_and_status = co_await get_client(client_config);
+    auto& client = client_and_status.first;
+    const auto status = client_and_status.second;
     if (!client) {
+      if (status == std::errc::operation_canceled) {
+        ELOG_DEBUG << "client pool of " << endpoint
+                   << " is stopping, cancel request.";
+        co_return return_type<T>{ylt::unexpect, std::errc::operation_canceled};
+      }
       ELOG_WARN << "send request to " << endpoint
                 << " failed. connection refused.";
       co_return return_type<T>{ylt::unexpect, std::errc::connection_refused};

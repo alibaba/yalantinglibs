@@ -298,7 +298,7 @@ struct ib_socket_shared_state_t
     }
     else if (has_close_) [[unlikely]] {
       ib_socket_shared_state_t::resume(
-          std::pair{std::make_error_code(std::errc::io_error), 0},
+          std::pair{std::make_error_code(std::errc::operation_canceled), 0},
           std::move(handler));
       return;
     }
@@ -1107,6 +1107,13 @@ class ib_socket_t {
         else {
           ELOG_DEBUG << "channel closed by channel:" << ec.message()
                      << ", QP:" << self->qp_->qp_num;
+        }
+
+        if (self->has_close_) {
+          // The socket is being closed locally, stop re-arming the wait on the
+          // released completion channel and report cancellation instead of
+          // the spurious bad_descriptor that the released descriptor yields.
+          ec = std::make_error_code(std::errc::operation_canceled);
         }
 
         if (ec) {

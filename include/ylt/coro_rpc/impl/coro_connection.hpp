@@ -328,12 +328,21 @@ class coro_connection : public std::enable_shared_from_this<coro_connection> {
 
       if (ec)
         AS_UNLIKELY {
-          ELOG_ERROR << "read error: " << ec.message() << ", conn_id "
-                     << conn_id_ << ", request ID:" << req_id
-                     << ", cost time = "
-                     << (std::chrono::steady_clock::now() - tp) /
-                            std::chrono::microseconds(1)
-                     << "us";
+          if (is_expected_close_error(ec)) {
+            ELOG_INFO << "connection " << conn_id_ << " close: " << ec.message()
+                      << ", request ID:" << req_id << ", cost time = "
+                      << (std::chrono::steady_clock::now() - tp) /
+                             std::chrono::microseconds(1)
+                      << "us";
+          }
+          else {
+            ELOG_ERROR << "read error: " << ec.message() << ", conn_id "
+                       << conn_id_ << ", request ID:" << req_id
+                       << ", cost time = "
+                       << (std::chrono::steady_clock::now() - tp) /
+                              std::chrono::microseconds(1)
+                       << "us";
+          }
           break;
         }
       else {
