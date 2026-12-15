@@ -639,6 +639,22 @@ class unpacker {
     }
   }
 
+  // Skip the padding of a map entry pair at the given member boundary.
+  // Pair is an explicit template parameter instead of a local variable type:
+  // MSVC (C++17) instantiates padding_size for the discarded branch when the
+  // lambda is nested in a function template, which fails for non-trivial
+  // pairs such as std::pair<std::string, unsigned int>.
+  template <typename Pair>
+  constexpr struct_pack::err_code STRUCT_PACK_INLINE
+  skip_pair_padding(std::size_t index) {
+    if constexpr (is_trivial_serializable<Pair, true>::value) {
+      return ignore_padding(align::padding_size<Pair>[index]);
+    }
+    else {
+      return errc{};
+    }
+  }
+
   template <uint64_t parent_tag, bool no_skip, std::size_t width,
             std::size_t bitset_width, typename Arg>
   constexpr struct_pack::err_code STRUCT_PACK_INLINE
@@ -1015,8 +1031,16 @@ class unpacker {
                 if SP_UNLIKELY (code) {
                   return code;
                 }
+                code = this->template skip_pair_padding<pair_type>(1);
+                if SP_UNLIKELY (code) {
+                  return code;
+                }
                 code = deserialize_map_value<size_type, version, NotSkip>(
                     item, std::move(value.first), value.second);
+                if SP_UNLIKELY (code) {
+                  return code;
+                }
+                code = this->template skip_pair_padding<pair_type>(2);
                 if SP_UNLIKELY (code) {
                   return code;
                 }
@@ -1036,6 +1060,10 @@ class unpacker {
                 value.first = {};
                 code =
                     deserialize_one<size_type, version, NotSkip>(value.first);
+                if SP_UNLIKELY (code) {
+                  return code;
+                }
+                code = this->template skip_pair_padding<pair_type>(1);
                 if SP_UNLIKELY (code) {
                   return code;
                 }
@@ -1062,6 +1090,10 @@ class unpacker {
                 if SP_UNLIKELY (code) {
                   return code;
                 }
+                code = this->template skip_pair_padding<pair_type>(2);
+                if SP_UNLIKELY (code) {
+                  return code;
+                }
               }
             }
             else {  // deserialize a address unstable unordered map with
@@ -1075,9 +1107,17 @@ class unpacker {
                 if SP_UNLIKELY (code) {
                   return code;
                 }
+                code = this->template skip_pair_padding<pair_type>(1);
+                if SP_UNLIKELY (code) {
+                  return code;
+                }
                 key_copy.push_back(value.first);
                 code = deserialize_map_value<size_type, version, NotSkip>(
                     item, std::move(value.first), value.second);
+                if SP_UNLIKELY (code) {
+                  return code;
+                }
+                code = this->template skip_pair_padding<pair_type>(2);
                 if SP_UNLIKELY (code) {
                   return code;
                 }
