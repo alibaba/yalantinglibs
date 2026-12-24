@@ -53,7 +53,7 @@ IGUANA_INLINE void parse_escape(U &value, It &&it, It &&end) {
       IGUANA_UNLIKELY {
         throw std::runtime_error(R"(Expected 4 hexadecimal digits)");
       }
-    auto code_point = parse_unicode_hex4(it);
+    auto code_point = parse_unicode_escape(it, end);
     encode_utf8(value, code_point);
   }
   else if (*it == 'n') {

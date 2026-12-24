@@ -1096,3 +1096,27 @@ void test_user_defined_struct() {
   example1();
   example2();
 }
+
+struct some_test_emoji {
+  std::string s;
+};
+YLT_REFL(some_test_emoji, s);
+
+TEST_CASE("test unicode surrogate pair") {
+  const std::string emoji = "\xF0\x9F\x98\x80";  // U+1F600
+
+  some_test_emoji t{};
+  struct_json::from_json(t, std::string(R"({"s":"a\uD83D\uDE00b"})"));
+  CHECK(t.s == "a" + emoji + "b");
+  struct_json::from_json(t, std::string(R"({"s":"\ud83d\ude00\u4e2d"})"));
+  CHECK(t.s == emoji + "\xE4\xB8\xAD");
+  // the last code point
+  struct_json::from_json(t, std::string(R"({"s":"\uDBFF\uDFFF"})"));
+  CHECK(t.s == "\xF4\x8F\xBF\xBF");
+
+  std::string str;
+  struct_json::to_json(some_test_emoji{emoji}, str);
+  some_test_emoji t1{};
+  struct_json::from_json(t1, str);
+  CHECK(t1.s == emoji);
+}

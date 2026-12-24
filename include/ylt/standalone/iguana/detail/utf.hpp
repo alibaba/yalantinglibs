@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cassert>
+#include <iterator>
 #include <stdexcept>
 
 #include "iguana/define.h"
@@ -24,6 +25,25 @@ inline unsigned parse_unicode_hex4(It &&it) {
       throw std::runtime_error("Invalid Unicode Escape Hex");
     }
     ++it;
+  }
+  return codepoint;
+}
+
+// Parse the digits behind "\u". A code point above 0xFFFF is escaped as a
+// surrogate pair, e.g. "\uD83D\uDE00" is U+1F600.
+template <typename It, typename End>
+inline unsigned parse_unicode_escape(It &it, const End &end) {
+  unsigned codepoint = parse_unicode_hex4(it);
+  if (codepoint >= 0xD800 && codepoint <= 0xDBFF &&
+      std::distance(it, end) >= 6) {
+    auto next = it;
+    if (*next++ == '\\' && *next++ == 'u') {
+      unsigned low = parse_unicode_hex4(next);
+      if (low >= 0xDC00 && low <= 0xDFFF) {
+        it = next;
+        return 0x10000 + ((codepoint - 0xD800) << 10) + (low - 0xDC00);
+      }
+    }
   }
   return codepoint;
 }
