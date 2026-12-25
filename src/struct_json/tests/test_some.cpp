@@ -1114,6 +1114,14 @@ TEST_CASE("test unicode surrogate pair") {
   struct_json::from_json(t, std::string(R"({"s":"\uDBFF\uDFFF"})"));
   CHECK(t.s == "\xF4\x8F\xBF\xBF");
 
+  // the closing quote is missing
+  std::string s;
+  const std::string unterminated = R"("\uD83D\uDE00)";
+  CHECK_THROWS(struct_json::from_json(s, unterminated));
+  std::error_code ec;
+  struct_json::from_json(s, unterminated, ec);
+  CHECK(ec);
+
   std::string str;
   struct_json::to_json(some_test_emoji{emoji}, str);
   some_test_emoji t1{};
