@@ -1058,6 +1058,19 @@ TEST_CASE("test string with default value") {
   std::cout << cfg.cert_file << std::endl;
 }
 
+struct emoji_t {
+  std::string s;
+};
+YLT_REFL(emoji_t, s);
+
+TEST_CASE("test unicode surrogate pair") {
+  emoji_t t{};
+  iguana::from_yaml(t, std::string(R"(s: "a\uD83D\uDE00b")"));
+  CHECK(t.s ==
+        "a\xF0\x9F\x98\x80"
+        "b");
+}
+
 // doctest comments
 // 'function' : must be 'attribute' - see issue #182
 DOCTEST_MSVC_SUPPRESS_WARNING_WITH_PUSH(4007)
