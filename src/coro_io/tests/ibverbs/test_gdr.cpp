@@ -25,6 +25,7 @@
 #include "ylt/coro_io/ibverbs/ib_io.hpp"
 #include "ylt/coro_io/ibverbs/ib_socket.hpp"
 #include "ylt/coro_io/io_context_pool.hpp"
+#include "ylt/coro_io/memory_owner.hpp"
 #include "ylt/easylog.hpp"
 #include "ylt/easylog/record.hpp"
 #include "ylt/struct_pack/util.h"
@@ -43,7 +44,7 @@ async_simple::coro::Lazy<std::error_code> echo_accept(
     coro_io::ExecutorWrapper<>* executor = coro_io::get_global_executor()) {
   asio::ip::tcp::acceptor acceptor(executor->get_asio_executor());
   std::error_code ec;
-  auto address = asio::ip::address_v4::from_string("0.0.0.0", ec);
+  auto address = asio::ip::make_address_v4("0.0.0.0", ec);
   if (ec) [[unlikely]] {
     co_return ec;
   }
@@ -86,16 +87,13 @@ async_simple::coro::Lazy<std::error_code> echo_accept(
   co_return ec;
 }
 
-uint16_t g_send_buffer_cnt = 4;
-
 async_simple::coro::Lazy<std::error_code> echo_connect(
     std::vector<std::function<
         async_simple::coro::Lazy<std::error_code>(coro_io::ib_socket_t&)>>
         functions,
-    coro_io::ExecutorWrapper<>* executor = coro_io::get_global_executor()) {
-  coro_io::ib_socket_t soc{
-      executor, coro_io::ib_socket_t::config_t{
-                    .send_buffer_cnt = g_send_buffer_cnt, .device = gdr_dev}};
+    coro_io::ExecutorWrapper<>* executor = coro_io::get_global_executor(),
+    coro_io::ib_socket_t::config_t config = {.device = gdr_dev}) {
+  coro_io::ib_socket_t soc{executor, config};
   ELOG_INFO << "tcp connecting port:" << port;
   auto ec =
       co_await coro_io::async_connect(soc, "127.0.0.1", std::to_string(port));
@@ -230,6 +228,65 @@ TEST_CASE("test socket close") {
   auto& ec2 = std::get<1>(result);
   CHECK_MESSAGE(ec1.value(), ec1.value().message());
   CHECK_MESSAGE(!ec2.value(), ec2.value().message());
+}
+
+TEST_CASE("test small GPU writes and combined send") {
+  auto send = [](coro_io::ib_socket_t& soc)
+      -> async_simple::coro::Lazy<std::error_code> {
+    if (soc.get_gpu_id() >= 0) {
+      CHECK(soc.get_raw_state()->max_inline_send_limit_ == 0);
+    }
+    memory_owner_t buffer(256, 0);
+    std::string data(buffer.size(), 'A');
+    coro_io::cuda_copy(buffer.data(), buffer.gpu_id(), data.data(), -1,
+                       data.size());
+    coro_io::data_view first(buffer.data(), 64, buffer.gpu_id());
+    auto [ec, len] = co_await coro_io::async_write(soc, first);
+    if (ec) {
+      co_return ec;
+    }
+    CHECK(len == first.size());
+    // The only send slot is still occupied on this executor. The next write
+    // must use the combine buffer before it can suspend.
+    CHECK(soc.sent_request_count() == 1);
+    std::tie(ec, len) = co_await coro_io::async_write(soc, buffer);
+    CHECK(len == buffer.size());
+    co_return ec;
+  };
+
+  auto read_tail = [](coro_io::ib_socket_t& soc)
+      -> async_simple::coro::Lazy<std::error_code> {
+    // The first byte was read into host memory. Consume the rest on GPU.
+    memory_owner_t tail(256, 0);
+    CHECK(soc.remain_read_buffer_size() == tail.size());
+    auto [ec, len] = co_await coro_io::async_read(soc, tail);
+    if (!ec) {
+      CHECK(len == tail.size());
+      std::string data(tail.size(), '\0');
+      coro_io::cuda_copy(data.data(), -1, tail.data(), tail.gpu_id(),
+                         tail.size());
+      CHECK(data == std::string(tail.size(), 'A'));
+    }
+    co_return ec;
+  };
+
+  for (auto device : {gdr_dev, coro_io::get_global_ib_device()}) {
+    auto executor = coro_io::get_global_executor();
+    // Wait for the peer's reply so the completion callback must flush the
+    // combined data before shutdown.
+    auto [result, timeout] = async_simple::coro::syncAwait(
+        collectAll<async_simple::SignalType::Terminate>(
+            collectAll(
+                echo_accept({test(test_read_some, 64),
+                             test(test_read_some, 256), test(test_write, 257)}),
+                echo_connect({send, test(test_read, 1), read_tail}, executor,
+                             {.send_buffer_cnt = 1, .device = device})),
+            coro_io::sleep_for(std::chrono::seconds{5})));
+    REQUIRE_MESSAGE(!timeout.value(), "combined send timed out");
+    auto& [ec1, ec2] = result.value();
+    CHECK_MESSAGE(!ec1.value(), ec1.value().message());
+    CHECK_MESSAGE(!ec2.value(), ec2.value().message());
+  }
 }
 
 TEST_CASE("test socket io") {

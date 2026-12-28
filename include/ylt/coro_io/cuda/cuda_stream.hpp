@@ -191,7 +191,8 @@ class cuda_stream_handler_t {
   cuda_stream_handler_t(std::shared_ptr<cuda_device_t> device)
       : device_(std::move(device)) {
     device_->set_context();
-    cuStreamCreate(&stream_, CU_STREAM_DEFAULT);
+    const auto err = cuStreamCreate(&stream_, CU_STREAM_DEFAULT);
+    YLT_CHECK_CUDA_ERR(err);
   }
 
   operator bool() const { return stream_ != nullptr; }

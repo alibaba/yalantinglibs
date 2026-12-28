@@ -254,7 +254,8 @@ struct ib_socket_shared_state_t
     ibv_send_wr sr{};
     ibv_send_wr* bad_wr = nullptr;
     sr.send_flags = IBV_SEND_SIGNALED;
-    if (max_inline_send_limit_ && sge.length <= max_inline_send_limit_) {
+    // init() sets the inline limit to zero for GPU-backed buffer pools.
+    if (sge.length > 0 && sge.length <= max_inline_send_limit_) {
       sr.send_flags |= IBV_SEND_INLINE;
     }
     sr.next = NULL;
@@ -513,10 +514,13 @@ class ib_socket_t {
     auto len = std::min(sz, remain_data_.size());
     if (len) {
 #ifdef YLT_ENABLE_CUDA
-      if (state_->handler_) {
+      if (*state_->handler_) {
         cuda_copy_async(*state_->handler_, dst, dst_gpu_id,
                         (void*)remain_data_.data(),
                         state_->handler_->get_gpu_id(), len);
+      }
+      else if (dst_gpu_id >= 0) {
+        cuda_copy(dst, dst_gpu_id, remain_data_.data(), -1, len);
       }
       else {
 #endif
@@ -528,7 +532,7 @@ class ib_socket_t {
       if (remain_data_.empty()) {
         assert(state_->recv_buf_);
 #ifdef YLT_ENABLE_CUDA
-        if (state_->handler_) {
+        if (*state_->handler_) {
           co_await state_->handler_->record(executor_);
         }
 #endif

@@ -219,12 +219,12 @@ struct async_send_callback_helper {
     if (!result.first && sz) {  // write small package data
       buffer = state->release_send_buffer();
       auto sge = buffer.subview(0, sz);
-      if (state->handler_) {
 #ifdef YLT_ENABLE_CUDA
+      if (*state->handler_) {
         // TODO: async here instead of syncwait
         state->handler_->record().get();
-#endif
       }
+#endif
       state->post_send_impl(sge, std::move(*this));
     }
     else {
