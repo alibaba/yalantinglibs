@@ -213,6 +213,15 @@ async_simple::coro::Lazy<std::error_code> read_iov(coro_io::ib_socket_t& soc,
   }
   co_return ec;
 }
+
+TEST_CASE("RTR preserves the device port for a global route") {
+  ibv_qp_attr attr{};
+  ibv_gid dgid{};
+  coro_io::detail::set_rtr_route(attr, 2, 0, dgid.raw);
+  CHECK(attr.ah_attr.is_global == 1);
+  CHECK(attr.ah_attr.port_num == 2);
+}
+
 TEST_CASE("test socket close") {
   ELOG_INFO << "start test socket close";
   auto result = async_simple::coro::syncAwait(collectAll(

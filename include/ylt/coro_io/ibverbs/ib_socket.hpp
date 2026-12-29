@@ -432,6 +432,20 @@ inline std::error_code ib_buffer_queue::post_recv_real(
   }
   return {};
 }
+
+inline void set_rtr_route(ibv_qp_attr& attr, uint16_t port, int gid_index,
+                          const uint8_t* dgid) {
+  attr.ah_attr.port_num = port;
+  attr.ah_attr.is_global = 0;
+  if (gid_index >= 0) {
+    attr.ah_attr.is_global = 1;
+    memcpy(&attr.ah_attr.grh.dgid, dgid, 16);
+    attr.ah_attr.grh.flow_label = 0;
+    attr.ah_attr.grh.hop_limit = 1;
+    attr.ah_attr.grh.sgid_index = gid_index;
+    attr.ah_attr.grh.traffic_class = 0;
+  }
+}
 }  // namespace detail
 
 class ib_socket_t {
@@ -1031,20 +1045,11 @@ class ib_socket_t {
     attr.rq_psn = 0;
     attr.max_dest_rd_atomic = 1;
     attr.min_rnr_timer = 8;
-    attr.ah_attr.is_global = 0;
     attr.ah_attr.dlid = dlid;
     attr.ah_attr.sl = 0;
     attr.ah_attr.src_path_bits = 0;
-    attr.ah_attr.port_num = state_->device_->port();
-    if (state_->device_->gid_index() >= 0) {
-      attr.ah_attr.is_global = 1;
-      attr.ah_attr.port_num = 1;
-      memcpy(&attr.ah_attr.grh.dgid, dgid, 16);
-      attr.ah_attr.grh.flow_label = 0;
-      attr.ah_attr.grh.hop_limit = 1;
-      attr.ah_attr.grh.sgid_index = state_->device_->gid_index();
-      attr.ah_attr.grh.traffic_class = 0;
-    }
+    detail::set_rtr_route(attr, state_->device_->port(),
+                          state_->device_->gid_index(), dgid);
     int flags = IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN |
                 IBV_QP_RQ_PSN | IBV_QP_MAX_DEST_RD_ATOMIC |
                 IBV_QP_MIN_RNR_TIMER;
