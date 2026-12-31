@@ -2,6 +2,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -230,6 +231,73 @@ TEST_CASE("test socket close") {
   CHECK_MESSAGE(!ec2.value(), ec2.value().message());
 }
 
+TEST_CASE("CUDA checks report the first error exactly once") {
+  int calls = 0;
+  auto operation = [&] {
+    return ++calls == 1 ? CUDA_ERROR_INVALID_VALUE : CUDA_SUCCESS;
+  };
+  try {
+    YLT_CHECK_CUDA_ERR(operation());
+    FAIL("CUDA error was ignored");
+  } catch (const std::runtime_error& e) {
+    auto expected = "code " + std::to_string(CUDA_ERROR_INVALID_VALUE);
+    CHECK(std::string_view(e.what()).find(expected) != std::string_view::npos);
+  }
+  CHECK(calls == 1);
+  CHECK_THROWS_AS(YLT_CHECK_CUDA_ERR(CUDA_ERROR_DEINITIALIZED),
+                  std::runtime_error);
+  CHECK_NOTHROW(coro_io::detail::log_cuda_cleanup_error(CUDA_SUCCESS));
+  CHECK_NOTHROW(
+      coro_io::detail::log_cuda_cleanup_error(CUDA_ERROR_DEINITIALIZED));
+  CHECK_NOTHROW(
+      coro_io::detail::log_cuda_cleanup_error(CUDA_ERROR_INVALID_VALUE));
+}
+
+TEST_CASE("failed GPU copies preserve the received packet and send space") {
+  auto retry = [](coro_io::ib_socket_t& soc)
+      -> async_simple::coro::Lazy<std::error_code> {
+    coro_io::data_view invalid{reinterpret_cast<char*>(1), 1, 0};
+    memory_owner_t buffer(256, 0);
+    REQUIRE(soc.remain_read_buffer_size() == 0);
+    auto failed_read = co_await coro_io::async_read(soc, invalid).coAwaitTry();
+    REQUIRE_THROWS_AS(failed_read.value(), std::runtime_error);
+    // Even a one-byte read must preserve the entire packet on failure.
+    REQUIRE(soc.remain_read_buffer_size() == buffer.size());
+    auto [ec, len] = co_await coro_io::async_read(soc, buffer);
+    if (ec) {
+      co_return ec;
+    }
+    REQUIRE(len == buffer.size());
+    CHECK(soc.remain_read_buffer_size() == 0);
+    std::string data(buffer.size(), '\0');
+    coro_io::cuda_copy(data.data(), -1, buffer.data(), buffer.gpu_id(), len);
+    CHECK(data == std::string(buffer.size(), 'A'));
+
+    // Exceed the inline limit and fail on the second SGE.
+    std::array<coro_io::data_view, 2> parts{
+        coro_io::data_view{std::string_view{data}, -1}, invalid};
+    auto space = soc.get_free_send_buffer_size();
+    auto failed_write = co_await coro_io::async_write(soc, parts).coAwaitTry();
+    REQUIRE_THROWS_AS(failed_write.value(), std::runtime_error);
+    CHECK(soc.get_free_send_buffer_size() == space);
+    co_return co_await test_write(soc, 257);
+  };
+
+  using config_t = coro_io::ib_socket_t::config_t;
+  for (const auto& config : {config_t{}, config_t{.device = gdr_dev}}) {
+    auto [result, timeout] = async_simple::coro::syncAwait(
+        collectAll<async_simple::SignalType::Terminate>(
+            collectAll(
+                echo_accept({test(test_write, 256), test(test_read, 257)}),
+                echo_connect({retry}, coro_io::get_global_executor(), config)),
+            coro_io::sleep_for(std::chrono::seconds{5})));
+    REQUIRE_MESSAGE(!timeout.value(), "GPU copy retry timed out");
+    auto& [server, client] = result.value();
+    CHECK(!server.value());
+    CHECK(!client.value());
+  }
+}
+
 TEST_CASE("test small GPU writes and combined send") {
   auto send = [](coro_io::ib_socket_t& soc)
       -> async_simple::coro::Lazy<std::error_code> {
@@ -258,10 +326,20 @@ TEST_CASE("test small GPU writes and combined send") {
       -> async_simple::coro::Lazy<std::error_code> {
     // The first byte was read into host memory. Consume the rest on GPU.
     memory_owner_t tail(256, 0);
-    CHECK(soc.remain_read_buffer_size() == tail.size());
+    REQUIRE(soc.remain_read_buffer_size() == tail.size());
+    if (soc.get_gpu_id() < 0) {
+      // A failed host-to-device copy must leave the entire tail for retry.
+      auto failed =
+          co_await soc
+              .consume(reinterpret_cast<char*>(1), tail.size(), tail.gpu_id())
+              .coAwaitTry();
+      REQUIRE_THROWS_AS(failed.value(), std::runtime_error);
+      REQUIRE(soc.remain_read_buffer_size() == tail.size());
+    }
     auto [ec, len] = co_await coro_io::async_read(soc, tail);
     if (!ec) {
       CHECK(len == tail.size());
+      CHECK(soc.remain_read_buffer_size() == 0);
       std::string data(tail.size(), '\0');
       coro_io::cuda_copy(data.data(), -1, tail.data(), tail.gpu_id(),
                          tail.size());

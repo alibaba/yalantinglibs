@@ -100,14 +100,23 @@ inline async_simple::coro::Lazy<std::size_t> consume_buffer(
   std::size_t transfer_total = 0;
   if (ib_socket.remain_read_buffer_size()) {
     while (sge_buffer.size()) {
-      auto length = co_await ib_socket.consume((char*)sge_buffer.front().addr,
-                                               sge_buffer.front().length,
-                                               sge_buffer.front().lkey);
-
+      auto& sge = sge_buffer.front();
+      auto result =
+          co_await ib_socket.consume((char*)sge.addr, sge.length, sge.lkey)
+              .coAwaitTry();
+#ifdef YLT_ENABLE_CUDA
+      // Finish earlier SGEs before value() rethrows the copy error.
+      if (result.hasError() && transfer_total > 0 &&
+          ib_socket.get_cuda_stream_handler()) [[unlikely]] {
+        co_await ib_socket.get_cuda_stream_handler().record(
+            ib_socket.get_coro_executor());
+      }
+#endif
+      auto length = result.value();
       transfer_total += length;
-      if (length < sge_buffer.front().length) {
-        sge_buffer.front().addr = sge_buffer.front().addr + length;
-        sge_buffer.front().length -= length;
+      if (length < sge.length) {
+        sge.addr += length;
+        sge.length -= length;
         break;
       }
       sge_buffer = sge_buffer.subspan(1);
@@ -193,13 +202,27 @@ async_simple::coro::
   }
   ibv_sge socket_buffer = ib_socket.get_recv_buffer();
   socket_buffer.length = result.second;
-  copy(handler, socket_buffer, sge_list);
+  if (result.second > 0) {
+    ib_socket.set_read_buffer_len(0, result.second);
+  }
+  std::exception_ptr copy_error;
+  try {
+    copy(handler, socket_buffer, sge_list);
+  } catch (...) {
+    copy_error = std::current_exception();
+  }
 #ifdef YLT_ENABLE_CUDA
   if (ib_socket.get_cuda_stream_handler()) {
     co_await ib_socket.get_cuda_stream_handler().record(
         ib_socket.get_coro_executor());
   }
 #endif
+  if (copy_error) [[unlikely]] {
+    if (result.second == 0) {
+      ib_socket.set_read_buffer_len(0, 0);
+    }
+    std::rethrow_exception(copy_error);
+  }
   size_t recved_len = std::min(result.second, io_size);
   ib_socket.set_read_buffer_len(recved_len, result.second - recved_len);
 
@@ -275,16 +298,26 @@ async_simple::coro::
     // we make sure it when split
     assert(socket_buffer.length >= io_size);
     socket_buffer.length = io_size;
-    ib_socket.consume_send_buffer(io_size);
   }
-  auto len = copy(handler, sge_list, socket_buffer);
-  assert(len == io_size);
-  if (enable_small_message_combine) {
+  std::exception_ptr copy_error;
+  try {
+    auto len = copy(handler, sge_list, socket_buffer);
+    assert(len == io_size);
+    if (!is_enable_inline_send) {
+      ib_socket.consume_send_buffer(io_size);
+    }
+  } catch (...) {
+    copy_error = std::current_exception();
+  }
+  if (enable_small_message_combine || copy_error) {
 #ifdef YLT_ENABLE_CUDA
     if (handler) {
       co_await handler->record(ib_socket.get_coro_executor());
     }
 #endif
+    if (copy_error) [[unlikely]] {
+      std::rethrow_exception(copy_error);
+    }
     ELOG_TRACE << "combine small message, now buffer size:" << now_buffer_data;
     co_return std::pair{std::error_code{}, io_size};
   }

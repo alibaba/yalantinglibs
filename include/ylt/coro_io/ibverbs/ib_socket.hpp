@@ -848,7 +848,7 @@ class ib_socket_t {
     return state_->sent_request_count();
   }
 
-  std::optional<ibv_sge> get_send_buffer_view() noexcept {
+  std::optional<ibv_sge> get_send_buffer_view() {
     if (state_->send_queue_.empty()) {
       auto buffer = buffer_pool()->get_buffer(gpu_id_);
       if (!buffer) {
