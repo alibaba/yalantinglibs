@@ -248,9 +248,6 @@ struct ib_socket_shared_state_t
 
   void post_send_impl(ibv_sge sge, callback_t&& handler,
                       bool skip_check_close = false) {
-    ELOG_TRACE << "post send sge length:" << sge.length
-               << ", address:" << sge.addr << ",lkey:" << sge.lkey
-               << ", QP:" << qp_->qp_num;
     ibv_send_wr sr{};
     ibv_send_wr* bad_wr = nullptr;
     sr.send_flags = IBV_SEND_SIGNALED;
@@ -269,8 +266,10 @@ struct ib_socket_shared_state_t
                         // to notify peer to close
       err = std::make_error_code(std::errc::operation_canceled);
     }
-    // post the receive request to the RQ
     else {
+      ELOG_TRACE << "post send sge length:" << sge.length
+                 << ", address:" << sge.addr << ",lkey:" << sge.lkey
+                 << ", QP:" << qp_->qp_num;
       if (auto ec = ibv_post_send(qp_.get(), &sr, &bad_wr); ec) [[unlikely]] {
         err = std::make_error_code(std::errc{std::abs(ec)});
         ELOG_ERROR << "ibv post send failed: " << err.message();
@@ -278,13 +277,13 @@ struct ib_socket_shared_state_t
                    << ", address:" << sge.addr << ",lkey:" << sge.lkey
                    << "flags:" << sr.send_flags << ", QP:" << qp_->qp_num;
       }
-      if (err) [[unlikely]] {
-        ib_socket_shared_state_t::resume(std::pair{err, std::size_t{0}},
-                                         std::move(handler));
-      }
-      else {
-        send_cb_.push(std::move(handler));
-      }
+    }
+    if (err) [[unlikely]] {
+      ib_socket_shared_state_t::resume(std::pair{err, std::size_t{0}},
+                                       std::move(handler));
+    }
+    else {
+      send_cb_.push(std::move(handler));
     }
   }
 
