@@ -22,6 +22,7 @@
 #include <chrono>
 #include <cstddef>
 #include <memory>
+#include <span>
 #include <thread>
 #include <variant>
 #include <ylt/coro_io/coro_io.hpp>
@@ -568,6 +569,7 @@ TEST_CASE("testing client with attachment") {
   auto ret = client.sync_call<echo_with_attachment>();
   CHECK(ret.has_value());
   CHECK(client.get_resp_attachment() == "");
+  CHECK_FALSE(client.is_resp_attachment_in_external_buf());
 
   client.set_req_attachment("hellohi");
   ret = client.sync_call<echo_with_attachment>();
@@ -577,6 +579,8 @@ TEST_CASE("testing client with attachment") {
   ret = client.sync_call<echo_with_attachment>();
   CHECK(ret.has_value());
   CHECK(client.get_resp_attachment() == "");
+  CHECK_FALSE(client.is_resp_attachment_in_external_buf());
+  CHECK(client.release_resp_attachment().empty());
 
   char buf[100], short_buf[1];
 
@@ -599,6 +603,76 @@ TEST_CASE("testing client with attachment") {
   assert(client.get_resp_attachment() == "This is attachment.");
   assert(!client.is_resp_attachment_in_external_buf());
   assert(client.get_resp_attachment().data() != short_buf);
+
+  client.set_resp_attachment_buf(buf);
+  ret = client.sync_call<echo_with_attachment>();
+  REQUIRE(ret.has_value());
+  CHECK(client.get_resp_attachment().empty());
+  CHECK_FALSE(client.is_resp_attachment_in_external_buf());
+}
+
+TEST_CASE("async RPC result reports the response attachment buffer") {
+  g_action = {};
+  coro_rpc_server server(1, 0, "127.0.0.1");
+  server.register_handler<echo_with_attachment>();
+  REQUIRE_FALSE(server.async_start().hasResult());
+  coro_rpc_client client;
+  REQUIRE_FALSE(
+      client.sync_connect("127.0.0.1", std::to_string(server.port())));
+
+  auto send = [&](std::string_view attachment,
+                  std::span<char> buffer = {}) -> Lazy<async_rpc_result<void>> {
+    request_config_t config{.request_attachment = attachment,
+                            .resp_attachment_buf = buffer};
+    auto result =
+        co_await co_await client.send_request<echo_with_attachment>(config);
+    REQUIRE(result.has_value());
+    CHECK(result->get_attachment() == attachment);
+    co_return result;
+  };
+
+  char buf[32], short_buf[1];
+  auto internal = syncAwait(send("hello"));
+  CHECK_FALSE(internal->is_attachment_in_external_buf());
+
+  auto external = syncAwait(send("hello", buf));
+  CHECK(external->is_attachment_in_external_buf());
+  CHECK(external->get_attachment().data() == buf);
+
+  auto fallback = syncAwait(send("hello", short_buf));
+  CHECK_FALSE(fallback->is_attachment_in_external_buf());
+  CHECK(fallback->get_attachment().data() != short_buf);
+
+  auto empty = syncAwait(send(""));
+  CHECK_FALSE(empty->is_attachment_in_external_buf());
+  auto empty_with_buffer = syncAwait(send("", buf));
+  CHECK_FALSE(empty_with_buffer->is_attachment_in_external_buf());
+}
+
+TEST_CASE("send_request_for forwards RPC arguments and applies the timeout") {
+  g_action = {};
+  coro_rpc_server server(1, 0, "127.0.0.1");
+  server.register_handler<hello, coro_func, hello_timeout>();
+  REQUIRE_FALSE(server.async_start().hasResult());
+  coro_rpc_client client;
+  REQUIRE_FALSE(
+      client.sync_connect("127.0.0.1", std::to_string(server.port())));
+
+  auto run = [&]() -> Lazy<void> {
+    auto greeting = co_await co_await client.send_request_for<hello>(1s);
+    REQUIRE(greeting.has_value());
+    CHECK(greeting->result() == "hello");
+
+    auto number = co_await co_await client.send_request_for<coro_func>(1s, 42);
+    REQUIRE(number.has_value());
+    CHECK(number->result() == 42);
+
+    auto timeout =
+        co_await co_await client.send_request_for<hello_timeout>(10ms);
+    REQUIRE_FALSE(timeout.has_value());
+    CHECK(timeout.error().code == errc::timed_out);
+  };
+  syncAwait(run());
 }
 
 TEST_CASE("testing std::string_view") {

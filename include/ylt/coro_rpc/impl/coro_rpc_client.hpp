@@ -140,7 +140,8 @@ struct async_rpc_result_base {
 
   int get_attachment_gpu_id() const noexcept { return attachment_.gpu_id(); }
   bool is_attachment_in_external_buf() const noexcept {
-    return buffer_.resp_attachment_buf_.data() == attachment_.data();
+    return !attachment_.empty() &&
+           attachment_.data() != buffer_.resp_attachment_buf_.data();
   }
   resp_body release_buffer() { return std::move(buffer_); }
 };
@@ -1129,8 +1130,9 @@ class coro_rpc_client {
   coro_io::data_view get_resp_attachment2() const { return resp_attachment_; }
 
   bool is_resp_attachment_in_external_buf() const {
-    return resp_attachment_.data() !=
-           control_->resp_buffer_.resp_attachment_buf_.data();
+    return !resp_attachment_.empty() &&
+           resp_attachment_.data() !=
+               control_->resp_buffer_.resp_attachment_buf_.data();
   }
 
   std::string release_resp_attachment() {
@@ -1739,7 +1741,8 @@ class coro_rpc_client {
         ret = co_await coro_io::async_read(
             socket,
             asio::buffer(controller->resp_buffer_.read_buf_.data(), body_len));
-        controller->resp_buffer_.resp_attachment_buf_.clear();
+        handler->get_buffer() = {};
+        controller->resp_buffer_.resp_attachment_buf_ = {};
       }
       else {
         auto &attachment_buffer = handler->get_buffer();
@@ -1936,7 +1939,7 @@ class coro_rpc_client {
       async_rpc_result<decltype(get_return_type<func>())>>>
   send_request_for(Duration request_timeout_duration, Args &&...args) {
     return send_request<func>(request_config_t{request_timeout_duration},
-                              std::string_view{}, std::forward<Args>(args)...);
+                              std::forward<Args>(args)...);
   }
 
  private:
