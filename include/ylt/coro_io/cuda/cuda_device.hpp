@@ -21,6 +21,7 @@
 #include <mutex>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "async_simple/coro/ConditionVariable.h"
@@ -30,22 +31,32 @@
 #include "ylt/coro_io/detail/client_queue.hpp"
 #include "ylt/easylog.hpp"
 
-#define YLT_CHECK_CUDA_ERR(err)                                               \
-  do {                                                                        \
-    if (err != CUDA_SUCCESS && err != CUDA_ERROR_DEINITIALIZED) {             \
-      const char* err_str = nullptr;                                          \
-      CUresult desc_err = cuGetErrorString(err, &err_str);                    \
-      std::string tmp =                                                       \
-          "CUDA Driver error: code " + std::to_string(static_cast<int>(err)); \
-      if (desc_err == CUDA_SUCCESS && err_str != nullptr) {                   \
-        tmp += " (" + std::string(err_str) + ")";                             \
-      }                                                                       \
-      ELOG_ERROR << tmp;                                                      \
-      throw std::runtime_error(tmp);                                          \
-    }                                                                         \
-  } while (0)
+#define YLT_CHECK_CUDA_ERR(err) ::coro_io::detail::check_cuda_err(err)
 
 namespace coro_io {
+namespace detail {
+inline void check_cuda_err(CUresult err) {
+  if (err == CUDA_SUCCESS) {
+    return;
+  }
+  const char* description = nullptr;
+  std::string message =
+      "CUDA Driver error: code " + std::to_string(static_cast<int>(err));
+  if (cuGetErrorString(err, &description) == CUDA_SUCCESS && description) {
+    message += " (" + std::string(description) + ")";
+  }
+  ELOG_ERROR << message;
+  throw std::runtime_error(message);
+}
+
+// Static GPU resources can outlive the CUDA driver.
+inline void log_cuda_cleanup_error(CUresult err) noexcept {
+  if (err != CUDA_SUCCESS && err != CUDA_ERROR_DEINITIALIZED) {
+    ELOG_ERROR << "CUDA cleanup failed, code " << static_cast<int>(err);
+  }
+}
+}  // namespace detail
+
 class cuda_device_t : public std::enable_shared_from_this<cuda_device_t> {
  public:
   static std::shared_ptr<std::vector<std::shared_ptr<cuda_device_t>>>
@@ -79,12 +90,18 @@ class cuda_device_t : public std::enable_shared_from_this<cuda_device_t> {
 
   void close() {}
 
-  void set_context() {
+  void set_context() { YLT_CHECK_CUDA_ERR(try_set_context()); }
+
+  CUresult try_set_context() noexcept {
     static thread_local CUcontext ctx = nullptr;
-    if (ctx != context_) {
-      YLT_CHECK_CUDA_ERR(cuCtxSetCurrent(context_));
+    if (ctx == context_) {
+      return CUDA_SUCCESS;
+    }
+    const auto err = cuCtxSetCurrent(context_);
+    if (err == CUDA_SUCCESS) {
       ctx = context_;
     }
+    return err;
   }
 
  private:

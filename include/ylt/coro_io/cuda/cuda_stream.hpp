@@ -191,7 +191,7 @@ class cuda_stream_handler_t {
   cuda_stream_handler_t(std::shared_ptr<cuda_device_t> device)
       : device_(std::move(device)) {
     device_->set_context();
-    cuStreamCreate(&stream_, CU_STREAM_DEFAULT);
+    YLT_CHECK_CUDA_ERR(cuStreamCreate(&stream_, CU_STREAM_DEFAULT));
   }
 
   operator bool() const { return stream_ != nullptr; }
@@ -210,10 +210,13 @@ class cuda_stream_handler_t {
     cuda_event_watcher::post(std::move(p), std::move(event));
     return std::move(future);
   }
-  ~cuda_stream_handler_t() {
-    if (device_) {
-      device_->set_context();
-      cuStreamDestroy(stream_);
+  ~cuda_stream_handler_t() noexcept {
+    if (device_ && stream_) {
+      auto err = device_->try_set_context();
+      if (err == CUDA_SUCCESS) {
+        err = cuStreamDestroy(stream_);
+      }
+      detail::log_cuda_cleanup_error(err);
     }
   }
   CUstream get_stream() { return stream_; }
