@@ -3,6 +3,7 @@
 #include <optional>
 #include <string>
 #include <ylt/coro_io/ibverbs/ib_device.hpp>
+#include <ylt/coro_io/ibverbs/ib_socket.hpp>
 
 #include "doctest.h"
 
@@ -112,6 +113,11 @@ TEST_CASE("default RDMA device selection") {
     scoped_rdma_device_name env("no such device");
     CHECK_THROWS_AS(inst.at(""), std::out_of_range);
     CHECK_THROWS_AS(ib_device_t::create({}), std::out_of_range);
+    // main() caches the process default before this subcase changes the
+    // environment.
+    if (!get_global_ib_device()) {
+      CHECK_THROWS_AS(ib_socket_t(), std::system_error);
+    }
     ib_device_manager_t manager;
     CHECK_FALSE(manager.find_device(""));
     CHECK(manager.find_device(name));

@@ -32,8 +32,8 @@ jobs:
       - name: Set up Soft-RoCE
         uses: ./.github/actions/install-soft-roce
 
-      - name: Install ninja-build
-        run: sudo apt-get install -y ninja-build
+      - name: Install build and diagnostic tools
+        run: sudo apt-get install -y ninja-build gdb
 
       - name: ccache
         uses: hendrikmuhs/ccache-action@v1.2.23
@@ -55,8 +55,54 @@ jobs:
             ibverbs_test ibverbs_pressure_test --parallel
 
       - name: Run ibverbs tests
-        working-directory: build
+        working-directory: build/src/coro_io/tests/ibverbs
+        env:
+          ASAN_OPTIONS: disable_coredump=0:abort_on_error=1
         run: |
-          # The pressure test registers many 256 KiB memory regions.
+          set -euo pipefail
           sudo prlimit --pid "$$" --memlock=unlimited:unlimited --nofile=65536:65536
-          ctest --output-on-failure -R ibverbs -C Debug -j 1 -V
+          ulimit -c unlimited
+          echo 'core.%p' | sudo tee /proc/sys/kernel/core_pattern
+
+          # Exercise multi-buffer transfers without saturating a shared runner.
+          echo '{"port":0,"concurrency":4,"request_size":524289,"test_time":5}' > ib_bench_config.json
+
+          for test in ibverbs_test ibverbs_pressure_test; do
+            echo "Running $test"
+            bin="../../../../output/tests/$test"
+            # A pseudo-terminal keeps doctest output line-buffered under ASan.
+            script -qefc "exec timeout -s ABRT --kill-after=15s 120s $bin --duration=true" /dev/null &
+            runner=$!
+            sleep 100 &
+            timer=$!
+            rc=0
+            wait -n -p finished "$runner" "$timer" || rc=$?
+            if [[ "$finished" == "$timer" ]]; then
+              # Capture the live process before timeout sends SIGABRT.
+              if pid=$(pgrep -fx "$bin --duration=true"); then
+                sudo timeout -k 2s 15s gdb -nx -batch -iex 'set auto-load off' \
+                  -p "$pid" -ex 'thread apply all bt' || true
+              fi
+              wait "$runner" || rc=$?
+            else
+              kill "$timer" 2>/dev/null || true
+            fi
+
+            if (( rc != 0 )); then
+              echo "::error::$test exited with status $rc"
+              for core in core.*; do
+                [[ -s "$core" ]] || continue
+                sudo timeout -k 5s 60s gdb -nx -batch -iex 'set auto-load off' \
+                  "$bin" -c "$core" -ex 'thread apply all bt' || true
+              done
+              exit "$rc"
+            fi
+          done
+
+      - name: RDMA diagnostics
+        if: always()
+        run: |
+          rdma link || true
+          rdma res show || true
+          rdma statistic show || true
+          sudo dmesg | tail -n 100 || true
