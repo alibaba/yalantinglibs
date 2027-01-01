@@ -1,0 +1,165 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+#
+# Adapted from Apache brpc's install-soft-RoCE action for yaLanTingLibs.
+
+name: Install Soft-RoCE
+description: Set up an isolated rdma_rxe device for the ibverbs tests
+
+runs:
+  using: composite
+  steps:
+    - name: Detect running kernel
+      id: kernel
+      shell: bash
+      run: echo "release=$(uname -r)" >> "$GITHUB_OUTPUT"
+
+    - name: Cache Soft-RoCE kernel module
+      if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop')
+      uses: actions/cache@v4
+      with:
+        path: ~/.cache/soft-roce/${{ steps.kernel.outputs.release }}
+        key: ${{ runner.os }}-${{ runner.arch }}-soft-roce-v1-${{ steps.kernel.outputs.release }}
+
+    - name: Restore Soft-RoCE kernel module (read-only)
+      if: github.event_name != 'push' || (github.ref != 'refs/heads/main' && github.ref != 'refs/heads/develop')
+      uses: actions/cache/restore@v4
+      with:
+        path: ~/.cache/soft-roce/${{ steps.kernel.outputs.release }}
+        key: ${{ runner.os }}-${{ runner.arch }}-soft-roce-v1-${{ steps.kernel.outputs.release }}
+
+    - name: Install RDMA userspace packages
+      shell: bash
+      run: |
+        sudo apt-get -o Acquire::Retries=3 update
+        sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+          ibverbs-providers ibverbs-utils iproute2 kmod libibverbs-dev \
+          librdmacm-dev rdma-core util-linux
+
+    - name: Load or build rdma_rxe
+      shell: bash
+      run: |
+        set -euo pipefail
+        kernel=$(uname -r)
+        cache="$HOME/.cache/soft-roce/$kernel"
+        apt_install=(sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends)
+
+        # Prefer the running kernel's packaged module.
+        if ! sudo modprobe rdma_rxe 2>/dev/null &&
+           "${apt_install[@]}" "linux-modules-extra-$kernel"; then
+          sudo modprobe rdma_rxe || true
+        fi
+
+        # insmod does not load dependencies.
+        sudo modprobe ib_core
+        sudo modprobe ib_uverbs
+        sudo modprobe rdma_cm || true
+        sudo modprobe rdma_ucm || true
+        sudo modprobe udp_tunnel
+        sudo modprobe ip6_udp_tunnel
+
+        if [[ -d /sys/module/rdma_rxe ]]; then
+          exit 0
+        fi
+        if [[ -f "$cache/rdma_rxe.ko" ]] && sudo insmod "$cache/rdma_rxe.ko"; then
+          exit 0
+        fi
+
+        # Azure kernels may omit CONFIG_RDMA_RXE. Build just the RXE driver.
+        "${apt_install[@]}" build-essential ca-certificates curl xz-utils "linux-headers-$kernel"
+        work=$(mktemp -d "$RUNNER_TEMP/soft-roce.XXXXXX")
+        trap 'rm -rf "$work"' EXIT
+        cd "$work"
+
+        build_and_load() {
+          local src=$1
+          # Check each command explicitly since this function runs in an if.
+          sed 's/[$](CONFIG_RDMA_RXE)/m/g' "$src/Makefile" > "$src/Kbuild" || return 1
+          make -C "/lib/modules/$kernel/build" M="$src" CONFIG_RDMA_RXE=m -j"$(nproc)" modules || return 1
+          sudo insmod "$src/rdma_rxe.ko" || return 1
+          install -Dm644 "$src/rdma_rxe.ko" "$cache/rdma_rxe.ko" || echo "::warning::Could not cache rdma_rxe.ko"
+        }
+
+        # Try Ubuntu's upstream version first, then the base release (e.g. 6.8.0 -> 6.8).
+        base=${kernel%%-*}
+        versions=("${base%.0}")
+        if [[ -r /proc/version_signature ]]; then
+          version=$(awk '{print $3}' /proc/version_signature)
+          if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$version" != "$base" ]]; then
+            versions=("${version%.0}" "${versions[@]}")
+          fi
+        fi
+
+        for version in "${versions[@]}"; do
+          tree="linux-$version"
+          url="https://cdn.kernel.org/pub/linux/kernel/v${version%%.*}.x/$tree.tar.xz"
+          src="$tree/drivers/infiniband/sw/rxe"
+          if curl -fsSL --retry 3 --connect-timeout 15 --max-time 120 "$url" -o linux.tar.xz &&
+             tar -xf linux.tar.xz "$src" && build_and_load "$work/$src"; then
+            exit 0
+          fi
+          echo "::warning::Failed to build or load rdma_rxe from $tree"
+        done
+
+        # Fall back to Ubuntu's kernel sources for downstream API changes.
+        if [[ -f /etc/apt/sources.list ]]; then
+          sed -n 's/^deb /deb-src /p' /etc/apt/sources.list | \
+            sudo tee /etc/apt/sources.list.d/soft-roce-src.list >/dev/null
+        fi
+        if [[ -f /etc/apt/sources.list.d/ubuntu.sources ]]; then
+          sudo sed -i -E 's/^Types:[[:space:]]*deb[[:space:]]*$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources
+        fi
+        sudo apt-get -o Acquire::Retries=3 update
+        "${apt_install[@]}" dpkg-dev
+        package=$(dpkg-query -W -f='${source:Package}=${source:Version}' "linux-headers-$kernel")
+        mkdir distro
+        cd distro
+        apt-get source --only-source "$package" || apt-get source --only-source "${package%%=*}"
+        build_and_load "$PWD"/*/drivers/infiniband/sw/rxe
+
+    - name: Bind Soft-RoCE to an isolated dummy interface
+      shell: bash
+      run: |
+        set -euo pipefail
+        # Avoid Azure's mana_0 on eth0 and allow an IB MTU of 4096.
+        sudo modprobe dummy
+        sudo ip link add yltrdma0 type dummy
+        sudo ip addr add 192.0.2.1/24 dev yltrdma0
+        sudo ip link set dev yltrdma0 mtu 4200 up
+        sudo rdma link add rxe0 type rxe netdev yltrdma0
+
+        port=/sys/class/infiniband/rxe0/ports/1
+        for _ in {1..50}; do
+          if grep -qx '4: ACTIVE' "$port/state" 2>/dev/null; then
+            for gid in "$port"/gids/*; do
+              read -r addr 2>/dev/null < "$gid" || continue
+              [[ "$addr" =~ ^([[:xdigit:]]{4}:){7}[[:xdigit:]]{4}$ ]] || continue
+              [[ ! "$addr" =~ :0000:0000:0000:0000$ ]] || continue
+              grep -qx yltrdma0 "$port/gid_attrs/ndevs/${gid##*/}" 2>/dev/null || continue
+              if timeout 2s ibv_devinfo -d rxe0; then
+                echo "YLT_RDMA_DEV_NAME=rxe0" >> "$GITHUB_ENV"
+                echo "YLT_RDMA_DEV_TYPE=rxe" >> "$GITHUB_ENV"
+                exit 0
+              fi
+              break
+            done
+          fi
+          sleep 0.2
+        done
+        rdma link show
+        echo "::error::rxe0 on yltrdma0 did not become ACTIVE with a usable GID and verbs context"
+        exit 1
