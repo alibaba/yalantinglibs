@@ -2,6 +2,7 @@
 #include <chrono>
 #include <cmath>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -202,6 +203,45 @@ TEST_CASE("RTR preserves the device port for a global route") {
   coro_io::detail::set_rtr_route(attr, 2, 0, dgid.raw);
   CHECK(attr.ah_attr.is_global == 1);
   CHECK(attr.ah_attr.port_num == 2);
+}
+
+TEST_CASE("close during the accept handshake reply cancels accept") {
+  using tcp = asio::ip::tcp;
+  using clock = std::chrono::steady_clock;
+  asio::io_context ctx;
+  coro_io::ExecutorWrapper<> executor(ctx.get_executor());
+  tcp::acceptor acceptor(ctx, {asio::ip::address_v4::loopback(), 0});
+  std::array endpoints{acceptor.local_endpoint()};
+  coro_io::ib_socket_t server(&executor), client(&executor);
+  std::optional<std::error_code> accept_ec, connect_ec;
+
+  acceptor.async_accept([&](std::error_code ec, tcp::socket peer_tcp) {
+    REQUIRE_FALSE(ec);
+    server.accept(std::move(peer_tcp)).start([&](auto&& result) {
+      accept_ec = result.value();
+    });
+  });
+  client.connect(endpoints).start([&](auto&& result) {
+    connect_ec = result.value();
+  });
+
+  // init_fd() precedes the asynchronous handshake reply. Keep its completion
+  // queued until close() has marked the socket closed.
+  const auto deadline = clock::now() + std::chrono::seconds{10};
+  while (!server.is_open() && !accept_ec) {
+    REQUIRE(ctx.run_one_for(deadline - clock::now()) == 1);
+  }
+  REQUIRE(server.is_open());
+  REQUIRE_FALSE(accept_ec.has_value());
+  server.close();
+  while (!accept_ec || !connect_ec) {
+    REQUIRE(ctx.run_one_for(deadline - clock::now()) == 1);
+  }
+  CHECK(*accept_ec == std::errc::operation_canceled);
+  CHECK_FALSE(server.is_open());
+  client.close();
+  ctx.run_for(deadline - clock::now());
+  CHECK(ctx.stopped());
 }
 
 TEST_CASE_FIXTURE(echo_fixture, "test socket close") {

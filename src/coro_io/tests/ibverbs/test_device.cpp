@@ -115,8 +115,14 @@ TEST_CASE("default RDMA device selection") {
     CHECK_THROWS_AS(ib_device_t::create({}), std::out_of_range);
     // main() caches the process default before this subcase changes the
     // environment.
-    if (!get_global_ib_device()) {
-      CHECK_THROWS_AS(ib_socket_t(), std::system_error);
+    if (env.previous == "no such device") {
+      REQUIRE_FALSE(get_global_ib_device());
+      try {
+        ib_socket_t soc;
+        FAIL("expected ib_socket_t construction to fail");
+      } catch (const std::system_error& err) {
+        CHECK(err.code() == std::errc::no_such_device);
+      }
     }
     ib_device_manager_t manager;
     CHECK_FALSE(manager.find_device(""));

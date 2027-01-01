@@ -67,11 +67,14 @@ jobs:
           # Exercise multi-buffer transfers without saturating a shared runner.
           echo '{"port":0,"concurrency":4,"request_size":524289,"test_time":5}' > ib_bench_config.json
 
-          for test in ibverbs_test ibverbs_pressure_test; do
-            echo "Running $test"
+          run_test() {
+            local test=$1
+            shift
+            echo "Running $test $*"
             bin="../../../../output/tests/$test"
+            printf -v cmd '%q ' "$bin" --duration=true "$@"
             # A pseudo-terminal keeps doctest output line-buffered under ASan.
-            script -qefc "exec timeout -s ABRT --kill-after=15s 120s $bin --duration=true" /dev/null &
+            script -qefc "exec timeout -s ABRT --kill-after=15s 120s $cmd" /dev/null &
             runner=$!
             sleep 100 &
             timer=$!
@@ -79,7 +82,7 @@ jobs:
             wait -n -p finished "$runner" "$timer" || rc=$?
             if [[ "$finished" == "$timer" ]]; then
               # Capture the live process before timeout sends SIGABRT.
-              if pid=$(pgrep -fx "$bin --duration=true"); then
+              if pid=$(pgrep -fx "$bin --duration=true${*:+ $*}"); then
                 sudo timeout -k 2s 15s gdb -nx -batch -iex 'set auto-load off' \
                   -p "$pid" -ex 'thread apply all bt' || true
               fi
@@ -97,7 +100,13 @@ jobs:
               done
               exit "$rc"
             fi
-          done
+          }
+
+          run_test ibverbs_test
+          YLT_RDMA_DEV_NAME="no such device" run_test ibverbs_test \
+            --test-case="default RDMA device selection" \
+            --subcase="missing YLT_RDMA_DEV_NAME target never falls back"
+          run_test ibverbs_pressure_test
 
       - name: RDMA diagnostics
         if: always()

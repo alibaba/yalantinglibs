@@ -31,6 +31,7 @@
 #include "ylt/coro_io/data_view.hpp"
 #include "ylt/coro_io/heterogeneous_buffer.hpp"
 #include "ylt/coro_io/ibverbs/ib_buffer.hpp"
+#include "ylt/coro_io/ibverbs/ib_error.hpp"
 #include "ylt/coro_io/ibverbs/ib_io.hpp"
 #include "ylt/coro_io/ibverbs/ib_socket.hpp"
 #include "ylt/coro_io/io_context_pool.hpp"
@@ -69,18 +70,19 @@ using namespace std::chrono_literals;
 using namespace std::literals;
 async_simple::coro::Lazy<std::error_code> echo_connect(
     coro_io::ib_socket_t &soc) {
-  std::string buffer;
-  buffer.resize(100);
   ELOG_INFO << "start echo connect";
   ELOG_INFO << "start read from client";
+  uint64_t sz;
   auto [ec, len] =
-      co_await coro_io::async_read(soc, std::string_view{buffer.data(), 8});
-  if (ec || len != 8) [[unlikely]] {
+      co_await coro_io::async_read(soc, asio::buffer(&sz, sizeof(sz)));
+  if (ec) [[unlikely]] {
     ELOG_INFO << "err when read client:" << ec.message();
     co_return ec;
   }
-  uint64_t sz = *(uint64_t *)buffer.data();
-  buffer.resize(sz);
+  if (len != sizeof(sz)) {
+    co_return std::make_error_code(std::errc::protocol_error);
+  }
+  std::string buffer(sz, '\0');
   std::tie(ec, len) =
       co_await coro_io::async_read(soc, std::string_view{buffer});
   if (ec) [[unlikely]] {
@@ -89,6 +91,7 @@ async_simple::coro::Lazy<std::error_code> echo_connect(
   else if (len != sz) {
     co_return std::make_error_code(std::errc::protocol_error);
   }
+  cnt[0] += len;
   ELOG_INFO << "read data ok:" << len;
   char ch = 'A';
   auto s_view = std::string_view{&ch, 1};
@@ -96,21 +99,31 @@ async_simple::coro::Lazy<std::error_code> echo_connect(
   while (true) {
     ELOG_DEBUG << "start read from client" << &soc;
     auto [r, s] = co_await async_simple::coro::collectAll(
-        coro_io::async_read(soc, std::string_view{buffer.data(), 8}),
+        coro_io::async_read(soc, asio::buffer(&sz, sizeof(sz))),
         coro_io::async_write(soc, s_view));
     ELOG_DEBUG << "server waiting io for r/w from client over" << &soc;
 
     if (r.hasError() || s.hasError()) [[unlikely]] {
       co_return std::make_error_code(std::errc::io_error);
     }
-    if (r.value().first) [[unlikely]] {
-      co_return r.value().first;
-    }
     if (s.value().first) [[unlikely]] {
       co_return s.value().first;
     }
-    uint64_t sz = *(uint64_t *)buffer.data();
-    if (ib.size() != buffer.size()) {
+    if (s.value().second != 1) {
+      co_return std::make_error_code(std::errc::protocol_error);
+    }
+    // Only a close between complete frames can end the exchange normally.
+    if (r.value().first == std::errc::operation_canceled &&
+        r.value().second == 0) {
+      co_return std::error_code{};
+    }
+    if (r.value().first) [[unlikely]] {
+      co_return r.value().first;
+    }
+    if (r.value().second != sizeof(sz)) {
+      co_return std::make_error_code(std::errc::protocol_error);
+    }
+    if (ib.size() != sz) {
       ib = coro_io::heterogeneous_buffer(sz, config.gpu_id);
     }
     auto [ec, len] = co_await coro_io::async_read(soc, coro_io::data_view{ib});
@@ -145,26 +158,55 @@ async_simple::coro::Lazy<std::error_code> echo_connect_read_some(
     ELOG_INFO << "err when read client:" << ec.message();
     co_return ec;
   }
+  if (len == 0) {
+    co_return std::make_error_code(std::errc::protocol_error);
+  }
+  cnt[0] += len;
   ELOG_INFO << "read data ok:" << len;
+  bool acked = false, peer_closing = false;
   while (true) {
     ELOG_DEBUG << "start read from client" << &soc;
-    auto [r, s] = co_await async_simple::coro::collectAll(
-        coro_io::async_read_some(soc, coro_io::data_view{ib}),
-        coro_io::async_write(
-            soc,
-            coro_io::data_view{std::string_view{ib.data(), 1}, ib.gpu_id()}));
-    ELOG_DEBUG << "server waiting io for r/w from client over" << &soc;
+    if (peer_closing) {
+      // Data queued before the close marker can still be read after sends fail.
+      std::tie(ec, len) =
+          co_await coro_io::async_read_some(soc, coro_io::data_view{ib});
+    }
+    else {
+      auto [r, s] = co_await async_simple::coro::collectAll(
+          coro_io::async_read_some(soc, coro_io::data_view{ib}),
+          coro_io::async_write(
+              soc,
+              coro_io::data_view{std::string_view{ib.data(), 1}, ib.gpu_id()}));
+      ELOG_DEBUG << "server waiting io for r/w from client over" << &soc;
 
-    if (r.hasError() || s.hasError()) [[unlikely]] {
-      co_return std::make_error_code(std::errc::io_error);
+      if (r.hasError() || s.hasError()) [[unlikely]] {
+        co_return std::make_error_code(std::errc::io_error);
+      }
+      auto [write_ec, written] = s.value();
+      if (!write_ec) {
+        if (written != 1) {
+          co_return std::make_error_code(std::errc::protocol_error);
+        }
+        acked = true;
+      }
+      else if (acked && (write_ec == std::errc::operation_canceled ||
+                         write_ec == std::errc::not_connected)) {
+        peer_closing = true;
+      }
+      else {
+        co_return write_ec;
+      }
+      std::tie(ec, len) = r.value();
     }
-    if (r.value().first) [[unlikely]] {
-      co_return r.value().first;
+    if (ec == std::errc::operation_canceled && len == 0) {
+      co_return std::error_code{};
     }
-    if (s.value().first) [[unlikely]] {
-      co_return s.value().first;
+    if (ec) [[unlikely]] {
+      co_return ec;
     }
-    len = r.value().second;
+    if (len == 0) {
+      co_return std::make_error_code(std::errc::protocol_error);
+    }
     cnt[0] += len;
     ELOG_DEBUG << "read data ok:" << len;
   }
@@ -172,7 +214,8 @@ async_simple::coro::Lazy<std::error_code> echo_connect_read_some(
 }
 
 async_simple::coro::Lazy<std::error_code> echo_client(
-    coro_io::ib_socket_t &soc, std::string_view send_view) {
+    coro_io::ib_socket_t &soc, std::string_view send_view,
+    std::stop_token stop) {
   std::string recv_buffer;
   recv_buffer.resize(1);
   std::string_view recv_view = std::string_view{recv_buffer};
@@ -184,7 +227,7 @@ async_simple::coro::Lazy<std::error_code> echo_client(
 #else
   memcpy(ib.data(), send_view.data(), send_view.size());
 #endif
-  while (true) {
+  while (!stop.stop_requested()) {
     auto [result, time_out] = co_await async_simple::coro::collectAll<
         async_simple::SignalType::Terminate>(
         async_simple::coro::collectAll(
@@ -219,7 +262,7 @@ async_simple::coro::Lazy<std::error_code> echo_client(
 }
 
 async_simple::coro::Lazy<std::error_code> echo_client_read_some(
-    coro_io::ib_socket_t &soc, std::string_view sv) {
+    coro_io::ib_socket_t &soc, std::string_view sv, std::stop_token stop) {
   std::string buffer;
   buffer.resize(config.buffer_size);
   coro_io::heterogeneous_buffer ib(sv.size(), config.gpu_id),
@@ -230,7 +273,7 @@ async_simple::coro::Lazy<std::error_code> echo_client_read_some(
   memcpy(ib.data(), sv.data(), sv.size());
 #endif
   ELOG_INFO << "start echo";
-  while (true) {
+  while (!stop.stop_requested()) {
     auto [result, time_out] = co_await async_simple::coro::collectAll<
         async_simple::SignalType::Terminate>(
         async_simple::coro::collectAll(
@@ -281,9 +324,11 @@ async_simple::coro::Lazy<std::error_code> run_connection(
                            {.recv_buffer_cnt = (uint16_t)config.recv_buffer_cnt,
                             .send_buffer_cnt = (uint16_t)config.send_buffer_cnt,
                             .device = g_dev});
-  std::stop_callback close_on_stop(stop, [&soc] {
+  auto close_socket = [&soc] {
     soc.close();
-  });
+  };
+  std::optional<std::stop_callback<decltype(close_socket)>> close_on_stop(
+      std::in_place, stop, close_socket);
   if (stop.stop_requested()) {
     co_return std::error_code{};
   }
@@ -294,6 +339,8 @@ async_simple::coro::Lazy<std::error_code> run_connection(
   else {
     ec = co_await coro_io::async_connect(soc, config.enable_client,
                                          std::to_string(config.port));
+    // Finish the current request before closing, even across multiple buffers.
+    close_on_stop.reset();
   }
   if (ec) {
     co_return ec;
@@ -312,14 +359,24 @@ async_simple::coro::Lazy<std::error_code> run_connection(
     if (config.test_type == 0) {
       const uint64_t sz = s.size() - sizeof(uint64_t);
       std::memcpy(s.data(), &sz, sizeof(sz));
-      ec = co_await echo_client(soc, s);
+      ec = co_await echo_client(soc, s, stop);
     }
     else {
-      ec = co_await echo_client_read_some(soc, s);
+      ec = co_await echo_client_read_some(soc, s, stop);
     }
   }
   --connect_cnt;
   co_return ec;
+}
+
+bool is_expected_stop_error(std::error_code ec) {
+  return !ec || ec == std::errc::operation_canceled ||
+         ec == std::errc::not_connected || ec == std::errc::connection_reset ||
+         ec == std::errc::connection_aborted ||
+         ec == std::errc::connection_refused || ec == std::errc::broken_pipe ||
+         ec == coro_io::make_error_code(IBV_WC_WR_FLUSH_ERR) ||
+         ec == coro_io::make_error_code(IBV_WC_RETRY_EXC_ERR) ||
+         ec == coro_io::make_error_code(IBV_WC_RNR_RETRY_EXC_ERR);
 }
 
 void start_connection(coro_io::ExecutorWrapper<> *executor,
@@ -328,10 +385,14 @@ void start_connection(coro_io::ExecutorWrapper<> *executor,
   run_connection(executor, stop, std::move(peer))
       .via(executor)
       .start([stop](auto &&result) {
-        if (!stop.stop_requested()) {
-          CHECK_FALSE(result.hasError());
-          if (!result.hasError()) {
+        CHECK_FALSE(result.hasError());
+        if (!result.hasError()) {
+          if (!stop.stop_requested()) {
             CHECK_MESSAGE(!result.value(), result.value().message());
+          }
+          else {
+            CHECK_MESSAGE(is_expected_stop_error(result.value()),
+                          result.value().message());
           }
         }
       });

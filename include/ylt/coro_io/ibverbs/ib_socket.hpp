@@ -682,6 +682,9 @@ class ib_socket_t {
       state_->peer_close_ = true;
       close();
     }
+    else if (state_->has_close_) {
+      co_return std::make_error_code(std::errc::operation_canceled);
+    }
     co_return write_ec;
   }
   void prepare_accpet(asio::ip::tcp::socket soc) noexcept {
