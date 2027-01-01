@@ -17,6 +17,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <stdexcept>
 
@@ -121,19 +122,25 @@ inline CUdeviceptr cuda_malloc(size_t size, cuda_device_t& dev,
 }
 
 // Equivalent of cudaFree
-inline void cuda_free(void* d_ptr, int gpu_id = 0) {
+inline void cuda_free(void* d_ptr, cuda_device_t& dev) noexcept {
   detail::time_guard guard("cuda_free");
-  cuda_device_t::get_cuda_device(gpu_id)->set_context();
-  YLT_CHECK_CUDA_ERR(cuMemFree((CUdeviceptr)d_ptr));
-}
-
-inline void cuda_free(void* d_ptr, cuda_device_t& dev) {
-  detail::time_guard guard("cuda_free");
-  dev.set_context();
+  auto err = dev.try_set_context();
   ELOG_TRACE << "cuda_free: " << d_ptr << ",device=" << dev.name() << "("
              << dev.get_gpu_id() << ")";
-  YLT_CHECK_CUDA_ERR(cuMemFree((CUdeviceptr)d_ptr));
+  if (err == CUDA_SUCCESS) {
+    err = cuMemFree(reinterpret_cast<CUdeviceptr>(d_ptr));
+  }
+  detail::log_cuda_cleanup_error(err);
 }
+
+inline void cuda_free(void* d_ptr, int gpu_id = 0) noexcept {
+  try {
+    cuda_free(d_ptr, *cuda_device_t::get_cuda_device(gpu_id));
+  } catch (const std::exception& e) {
+    ELOG_ERROR << "CUDA device lookup failed during cleanup: " << e.what();
+  }
+}
+
 inline void cuda_copy_async(cuda_stream_handler_t& stream, void* dst,
                             int dst_gpu_id, const void* src, int src_gpu_id,
                             std::size_t len) {
@@ -157,12 +164,12 @@ inline void cuda_copy_async(cuda_stream_handler_t& stream, void* dst,
   if (dst_gpu_id == -1) {
     // D2H: src is device, dst is host (pinned)
     CUdeviceptr d_src = reinterpret_cast<CUdeviceptr>(src);
-    cuMemcpyDtoHAsync(dst, d_src, len, cu_stream);
+    YLT_CHECK_CUDA_ERR(cuMemcpyDtoHAsync(dst, d_src, len, cu_stream));
   }
   else if (src_gpu_id == -1) {
     // H2D: src is host (pinned), dst is device
     CUdeviceptr d_dst = reinterpret_cast<CUdeviceptr>(dst);
-    cuMemcpyHtoDAsync(d_dst, src, len, cu_stream);
+    YLT_CHECK_CUDA_ERR(cuMemcpyHtoDAsync(d_dst, src, len, cu_stream));
   }
   else {
     // D2D
@@ -170,12 +177,12 @@ inline void cuda_copy_async(cuda_stream_handler_t& stream, void* dst,
     CUdeviceptr d_src = reinterpret_cast<CUdeviceptr>(src);
 
     if (dst_gpu_id == src_gpu_id) {
-      cuMemcpyDtoDAsync(d_dst, d_src, len, cu_stream);
+      YLT_CHECK_CUDA_ERR(cuMemcpyDtoDAsync(d_dst, d_src, len, cu_stream));
     }
     else {
-      cuMemcpyPeerAsync(d_dst, *cuda_device_t::get_cuda_device(ctx_gpu_id),
-                        d_src, *cuda_device_t::get_cuda_device(src_gpu_id), len,
-                        cu_stream);
+      YLT_CHECK_CUDA_ERR(cuMemcpyPeerAsync(
+          d_dst, *cuda_device_t::get_cuda_device(ctx_gpu_id), d_src,
+          *cuda_device_t::get_cuda_device(src_gpu_id), len, cu_stream));
     }
   }
 }
@@ -187,7 +194,7 @@ inline CUdeviceptr cuda_malloc_async(cuda_stream_handler_t& stream,
     return (CUdeviceptr) nullptr;
   stream.get_device().set_context();
   CUdeviceptr d_ptr;
-  cuMemAllocAsync(&d_ptr, len, stream.get_stream());
+  YLT_CHECK_CUDA_ERR(cuMemAllocAsync(&d_ptr, len, stream.get_stream()));
   bool enable = 1;
   if (enable_gdr) {
     cuPointerSetAttribute(&enable, CU_POINTER_ATTRIBUTE_SYNC_MEMOPS, d_ptr);
@@ -195,12 +202,16 @@ inline CUdeviceptr cuda_malloc_async(cuda_stream_handler_t& stream,
   return d_ptr;
 }
 
-inline void cuda_free_async(cuda_stream_handler_t& stream, void* mem) {
+inline void cuda_free_async(cuda_stream_handler_t& stream, void* mem) noexcept {
   detail::time_guard guard("cuda_free_async");
   if (!mem)
     return;
-  stream.get_device().set_context();
-  cuMemFreeAsync(reinterpret_cast<CUdeviceptr>(mem), stream.get_stream());
+  auto err = stream.get_device().try_set_context();
+  if (err == CUDA_SUCCESS) {
+    err =
+        cuMemFreeAsync(reinterpret_cast<CUdeviceptr>(mem), stream.get_stream());
+  }
+  detail::log_cuda_cleanup_error(err);
 }
 
 }  // namespace coro_io
