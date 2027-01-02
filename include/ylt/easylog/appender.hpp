@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <shared_mutex>
 #include <string>
 #include <string_view>
@@ -112,13 +113,8 @@ class appender {
 
   void start_thread() {
     write_thd_ = std::thread([this] {
+      record_t record;
       while (!stop_) {
-        if (max_files_ > 0 && file_size_ > max_file_size_ &&
-            static_cast<size_t>(-1) != file_size_) {
-          roll_log_files();
-        }
-
-        record_t record;
         if (queue_.try_dequeue(record)) {
           enable_console_ ? write_record<false, true>(record)
                           : write_record<false, false>(record);
@@ -130,21 +126,14 @@ class appender {
             return queue_.size_approx() > 0 || stop_;
           });
         }
-
-        if (stop_) {
-          if (queue_.size_approx() > 0) {
-            while (queue_.try_dequeue(record)) {
-              if (max_files_ > 0 && file_size_ > max_file_size_ &&
-                  static_cast<size_t>(-1) != file_size_) {
-                roll_log_files();
-              }
-
-              enable_console_ ? write_record<false, true>(record)
-                              : write_record<false, false>(record);
-            }
-          }
-        }
       }
+
+      // stop() may have been called before this thread started.
+      while (queue_.try_dequeue(record)) {
+        enable_console_ ? write_record<false, true>(record)
+                        : write_record<false, false>(record);
+      }
+      flush();
     });
   }
 
@@ -178,11 +167,9 @@ class appender {
   template <bool sync = false, bool enable_console = false>
   void write_record(record_t &record) {
     std::unique_lock guard(get_mutex<sync>());
-    if constexpr (sync == true) {
-      if (max_files_ > 0 && file_size_ > max_file_size_ &&
-          static_cast<size_t>(-1) != file_size_) {
-        roll_log_files();
-      }
+    if (max_files_ > 0 && file_size_ > max_file_size_ &&
+        static_cast<size_t>(-1) != file_size_) {
+      roll_log_files();
     }
 
     auto buf = get_time_str(record.get_time_point());
@@ -302,16 +289,11 @@ class appender {
   }
 
   void stop() {
-    if (!write_thd_.joinable()) {
-      return;
-    }
-
+    std::lock_guard stop_lock(stop_mtx_);
     {
       std::lock_guard guard(que_mtx_);
-      if (!stop_) {
-        stop_ = true;
-        cnd_.notify_one();
-      }
+      stop_ = true;
+      cnd_.notify_one();
     }
 
     if (write_thd_.joinable()) {
@@ -424,6 +406,7 @@ class appender {
   std::ofstream file_;
 
   std::mutex que_mtx_;
+  std::mutex stop_mtx_;
 
   ylt::detail::moodycamel::ConcurrentQueue<record_t> queue_;
   std::thread write_thd_;
