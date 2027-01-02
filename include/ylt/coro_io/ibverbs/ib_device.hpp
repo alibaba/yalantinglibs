@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -374,12 +375,34 @@ class ib_device_t : public std::enable_shared_from_this<ib_device_t> {
     return buffer_pool_;
   }
 
+  struct async_event_watcher_state_t {
+    std::mutex mtx;
+    std::unique_ptr<asio::posix::stream_descriptor> fd;
+    bool stopped = false;
+
+    void stop() {
+      std::lock_guard lock(mtx);
+      if (stopped) {
+        return;
+      }
+      stopped = true;
+      if (fd) {
+        std::error_code ec;
+        [[maybe_unused]] auto _ = fd->cancel(ec);
+        fd->release();  // The verbs context owns the native descriptor.
+        fd.reset();
+      }
+    }
+  };
+
   struct async_event_watcher_manager_t
-      : public std::unordered_map<ib_device_t*, std::weak_ptr<ib_device_t>> {
+      : public std::unordered_map<ib_device_t*,
+                                  std::weak_ptr<async_event_watcher_state_t>> {
+    static constexpr auto key = "ylt_ib_watch";
     ~async_event_watcher_manager_t() {
-      for (auto& [_, dev] : *this) {
-        if (auto ptr = dev.lock(); ptr) {
-          ptr->stop_async_event_watcher();
+      for (auto& [_, watcher] : *this) {
+        if (auto ptr = watcher.lock()) {
+          ptr->stop();
         }
       }
     }
@@ -536,52 +559,68 @@ class ib_device_t : public std::enable_shared_from_this<ib_device_t> {
       return;
     }
     auto executor = coro_io::get_global_executor();
-    async_event_watcher_fd_ = std::unique_ptr<asio::posix::stream_descriptor>(
-        new asio::posix::stream_descriptor(executor->get_asio_executor(),
-                                           ctx_->async_fd));
+    watcher_->fd = std::make_unique<asio::posix::stream_descriptor>(
+        executor->get_asio_executor(), ctx_->async_fd);
     auto listen_event = [](std::weak_ptr<ib_device_t> dev,
                            coro_io::ExecutorWrapper<>* executor)
         -> async_simple::coro::Lazy<void> {
-      std::error_code ec;
       auto self = dev.lock();
-      if (self == nullptr) {
+      if (!self) {
         co_return;
       }
+      auto watcher = self->watcher_;
       auto self_raw_ptr = self.get();
-      (*executor->get_data_with_default<async_event_watcher_manager_t>(
-          "ylt_ib_watch"))[self_raw_ptr] = dev;
-      auto name = std::string{self->name()};
-      ELOG_INFO << "start_async_event_watcher of device:" << name << " start";
-      while (!ec) {
+      using manager = async_event_watcher_manager_t;
+      (*executor->get_data_with_default<manager>(manager::key))[self_raw_ptr] =
+          watcher;
+      ELOG_INFO << "start_async_event_watcher of device:" << self->name()
+                << " start";
+      while (true) {
         coro_io::callback_awaitor<std::error_code> awaitor;
-        ec = co_await awaitor.await_resume([&self](auto handler) {
-          self->async_event_watcher_fd_->async_wait(
-              asio::posix::stream_descriptor::wait_read,
-              [handler](const std::error_code& ec) mutable {
-                handler.set_value_then_resume(ec);
-              });
-          self = nullptr;
-        });
-        if (!ec) {
-          self = dev.lock();
-          if (!self) {
-            ELOG_DEBUG
-                << "ib_device async event stop listening by close device:"
-                << name;
+        auto ec =
+            co_await awaitor.await_resume([&self, &watcher](auto handler) {
+              auto released_self = std::move(self);
+              bool cancelled;
+              {
+                std::lock_guard lock(watcher->mtx);
+                cancelled = watcher->stopped || !watcher->fd;
+                if (!cancelled) {
+                  watcher->fd->async_wait(
+                      asio::posix::stream_descriptor::wait_read,
+                      [handler](const std::error_code& ec) mutable {
+                        handler.set_value_then_resume(ec);
+                      });
+                }
+              }
+              // Both destruction and inline resumption can reacquire the mutex.
+              released_self.reset();
+              if (cancelled) {
+                handler.set_value_then_resume(
+                    std::make_error_code(std::errc::operation_canceled));
+              }
+            });
+        if (ec == asio::error::operation_aborted ||
+            ec == std::errc::operation_canceled || !(self = dev.lock())) {
+          break;
+        }
+        {
+          std::lock_guard lock(watcher->mtx);
+          if (watcher->stopped) {
             break;
           }
-          self->poll_async_events();
         }
-        else {
+        if (ec) {
           ELOG_DEBUG << "ib_device async event stop listening by error:"
-                     << ec.message() << ",device:" << name;
+                     << ec.message() << ",device:" << self->name();
+          break;
         }
+        self->poll_async_events();
       }
-      auto* table = executor->get_data<async_event_watcher_manager_t>(
-          "ib_device_async_event_watcher");
-      if (table) {
+      if (auto* table = executor->get_data<manager>(manager::key)) {
         auto iter = table->find(self_raw_ptr);
-        if (iter != table->end() && weak_ptrs_equal(iter->second, dev)) {
+        if (iter != table->end() &&
+            weak_ptrs_equal<async_event_watcher_state_t>(iter->second,
+                                                         watcher)) {
           table->erase(iter);
         }
       }
@@ -589,16 +628,13 @@ class ib_device_t : public std::enable_shared_from_this<ib_device_t> {
     listen_event(shared_from_this(), executor).via(executor).detach();
   }
 
-  void stop_async_event_watcher() {
-    std::error_code ec;
-    [[maybe_unused]] auto _ = async_event_watcher_fd_->cancel(ec);
-    async_event_watcher_fd_->release();
-  }
+  void stop_async_event_watcher() { watcher_->stop(); }
 
   std::string name_;
   std::unique_ptr<ibv_context, ib_deleter> ctx_;
   std::unique_ptr<ibv_pd, ib_deleter> pd_;
-  std::unique_ptr<asio::posix::stream_descriptor> async_event_watcher_fd_;
+  std::shared_ptr<async_event_watcher_state_t> watcher_ =
+      std::make_shared<async_event_watcher_state_t>();
   std::shared_ptr<ib_buffer_pool_t> buffer_pool_;
   std::atomic<bool> support_inline_data_ = true;
   std::atomic<bool> support_relaxed_ordering_ = true;

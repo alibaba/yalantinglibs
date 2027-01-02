@@ -1,7 +1,12 @@
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
+#include <future>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <ylt/coro_io/ibverbs/ib_device.hpp>
 #include <ylt/coro_io/ibverbs/ib_socket.hpp>
 
@@ -153,4 +158,83 @@ TEST_CASE("test device") {
 TEST_CASE("test device invalid") {
   CHECK_THROWS_AS(ib_device_t::create({"", 3}), std::system_error);
   CHECK_THROWS_AS(ib_device_t::create({"no such"}), std::out_of_range);
+}
+
+TEST_CASE("device watcher stops across threads and unregisters") {
+  using manager = ib_device_t::async_event_watcher_manager_t;
+  using state = ib_device_t::async_event_watcher_state_t;
+  state uninitialized;
+  uninitialized.stop();
+  CHECK(uninitialized.stopped);
+
+  auto& pool = g_io_context_pool();
+  for (int i = 0; i < 16; ++i) {
+    auto dev = ib_device_t::create({});
+    // Inspect the registry only on the watcher's single-threaded executor.
+    using watcher_ptr = std::shared_ptr<state>;
+    using executor_ptr = coro_io::ExecutorWrapper<>*;
+    auto lookup = [key = dev.get()](
+                      executor_ptr executor,
+                      std::chrono::steady_clock::time_point deadline) {
+      auto p = std::make_shared<std::promise<std::shared_ptr<state>>>();
+      auto result = p->get_future();
+      executor->schedule([p, executor, key] {
+        auto* table = executor->get_data<manager>(manager::key);
+        p->set_value(table && table->count(key) ? table->at(key).lock()
+                                                : nullptr);
+      });
+      REQUIRE(result.wait_until(deadline) == std::future_status::ready);
+      return result.get();
+    };
+    auto executors = pool.get_all_executor();
+    const auto hint = pool.current_io_context() % pool.pool_size();
+    executor_ptr executor = nullptr;
+    watcher_ptr watcher;
+    const auto locate_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    do {
+      watcher = lookup(executors[hint].get(), locate_deadline);
+      if (watcher) {
+        executor = executors[hint].get();
+        break;
+      }
+      for (auto& candidate : executors) {
+        if (candidate.get() == executors[hint].get()) {
+          continue;
+        }
+        watcher = lookup(candidate.get(), locate_deadline);
+        if (watcher) {
+          executor = candidate.get();
+          break;
+        }
+      }
+      if (executor) {
+        break;
+      }
+      std::this_thread::yield();
+    } while (std::chrono::steady_clock::now() < locate_deadline);
+    REQUIRE(watcher);
+    std::thread closer([dev = std::move(dev)]() mutable {
+      dev.reset();
+    });
+    if (i % 2) {
+      watcher->stop();
+    }
+    closer.join();
+    const auto unregister_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    auto lookup_registered = [&] {
+      return lookup(executor, unregister_deadline);
+    };
+    while (lookup_registered() &&
+           std::chrono::steady_clock::now() < unregister_deadline) {
+      std::this_thread::yield();
+    }
+    CHECK_FALSE(lookup_registered());
+    {
+      std::lock_guard lock(watcher->mtx);
+      CHECK(watcher->stopped);
+      CHECK_FALSE(watcher->fd);
+    }
+  }
 }
