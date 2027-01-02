@@ -370,10 +370,17 @@ async_simple::coro::Lazy<std::error_code> run_connection(
 }
 
 bool is_expected_stop_error(std::error_code ec) {
+  // The TCP handshake can return Asio errors that don't match std::errc.
   return !ec || ec == std::errc::operation_canceled ||
          ec == std::errc::not_connected || ec == std::errc::connection_reset ||
          ec == std::errc::connection_aborted ||
          ec == std::errc::connection_refused || ec == std::errc::broken_pipe ||
+         ec == asio::error::operation_aborted || ec == asio::error::eof ||
+         ec == asio::error::not_connected ||
+         ec == asio::error::connection_reset ||
+         ec == asio::error::connection_aborted ||
+         ec == asio::error::connection_refused ||
+         ec == asio::error::broken_pipe ||
          ec == coro_io::make_error_code(IBV_WC_WR_FLUSH_ERR) ||
          ec == coro_io::make_error_code(IBV_WC_RETRY_EXC_ERR) ||
          ec == coro_io::make_error_code(IBV_WC_RNR_RETRY_EXC_ERR);
