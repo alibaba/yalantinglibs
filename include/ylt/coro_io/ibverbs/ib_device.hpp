@@ -19,7 +19,9 @@
 #include <netinet/in.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
@@ -38,6 +40,14 @@
 
 namespace coro_io {
 namespace detail {
+inline std::string resolve_ib_device_name(const std::string& dev_name) {
+  if (!dev_name.empty()) {
+    return dev_name;
+  }
+  const char* name = std::getenv("YLT_RDMA_DEV_NAME");
+  return name ? name : "";
+}
+
 class ib_devices_t {
  public:
   static auto& instance() {
@@ -53,17 +63,17 @@ class ib_devices_t {
   }
 
   ibv_device* at(const std::string& dev_name) {
-    if (dev_name.empty()) {
+    auto name = resolve_ib_device_name(dev_name);
+    if (name.empty()) {
       return (*this)[0];
     }
 
-    auto list = get_devices();
-
-    auto it = std::find_if(list.begin(), list.end(), [&dev_name](auto dev) {
-      return dev->name == dev_name;
-    });
-    size_t i = std::distance(list.begin(), it);
-    return (*this)[i];
+    for (auto dev : get_devices()) {
+      if (dev->name == name) {
+        return dev;
+      }
+    }
+    throw std::out_of_range("RDMA device not found: " + name);
   }
 
   std::span<ibv_device*> get_devices() { return {dev_list_, (size_t)size_}; }
@@ -266,7 +276,15 @@ class ib_device_t : public std::enable_shared_from_this<ib_device_t> {
     }
     name_ = ibv_get_device_name(dev);
     ctx_.reset(ibv_open_device(dev));
+    if (!ctx_) {
+      throw std::system_error(errno, std::generic_category(),
+                              "ibv_open_device: " + name_);
+    }
     pd_.reset(ibv_alloc_pd(ctx_.get()));
+    if (!pd_) {
+      throw std::system_error(errno, std::generic_category(),
+                              "ibv_alloc_pd: " + name_);
+    }
 
     if (auto ret = ibv_query_port(ctx_.get(), conf.port, &attr_); ret != 0) {
       auto ec = std::make_error_code((std::errc)ret);
@@ -640,11 +658,13 @@ class ib_device_manager_t {
   }
   ib_device_manager_t(const ib_device_t::config_t& conf = {}) {
     auto& devices = detail::ib_devices_t::instance();
+    const auto default_name = detail::resolve_ib_device_name(conf.dev_name);
     for (auto& native_dev : devices.get_devices()) {
       try {
         auto dev = ib_device_t::create(conf, native_dev);
         auto [iter, is_ok] = device_map_.emplace(dev->name(), dev);
-        if (is_ok && default_device_ == nullptr) {
+        if (is_ok && !default_device_ &&
+            (default_name.empty() || iter->first == default_name)) {
           default_device_ = iter->second;
         }
       } catch (const std::system_error& error) {
@@ -652,14 +672,10 @@ class ib_device_manager_t {
       }
     }
     if (!default_device_) {
-      ELOG_ERROR << "get rdma device failed, there is no available device";
+      ELOG_ERROR << "No available default RDMA device: " << default_name;
     }
   }
   std::shared_ptr<ib_device_t> find_device(std::string name) {
-    if (!default_device_) [[unlikely]] {
-      ELOG_ERROR << "get rdma device failed, there is no available device";
-      return nullptr;
-    }
     if (name.empty()) {
       return default_device_;
     }
@@ -682,9 +698,19 @@ inline std::shared_ptr<ib_device_manager_t> g_ib_device_manager(
   return dev_map;
 }
 
+namespace detail {
+inline ib_device_t::config_t global_ib_manager_config(
+    ib_device_t::config_t manager_conf) {
+  // The first lookup's name applies only to that lookup.
+  manager_conf.dev_name.clear();
+  return manager_conf;
+}
+}  // namespace detail
+
 inline std::shared_ptr<ib_device_t> get_global_ib_device(
     const ib_device_t::config_t& conf = {}) {
-  static auto dev_map = g_ib_device_manager(conf);
+  static auto dev_map =
+      g_ib_device_manager(detail::global_ib_manager_config(conf));
   return dev_map->find_device(conf.dev_name);
 }
 
