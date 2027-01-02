@@ -2,6 +2,7 @@
 #include <chrono>
 #include <cmath>
 #include <functional>
+#include <future>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -325,6 +326,66 @@ TEST_CASE_FIXTURE(echo_fixture, "test socket close") {
   auto& ec2 = std::get<1>(result);
   CHECK_MESSAGE(ec1.value(), ec1.value().message());
   CHECK_MESSAGE(!ec2.value(), ec2.value().message());
+}
+
+TEST_CASE("post_send after close") {
+  coro_io::ib_socket_t soc;
+  auto state = soc.get_raw_state();
+  // Create a real QP without a peer so shutdown cannot flush the pending send.
+  ibv_qp_init_attr attr{};
+  attr.send_cq = attr.recv_cq = state->cq_.get();
+  attr.qp_type = IBV_QPT_RC;
+  attr.cap = soc.get_config().cap;
+  attr.cap.max_inline_data = 0;
+  state->qp_.reset(ibv_create_qp(state->device_->pd(), &attr));
+  REQUIRE(state->qp_ != nullptr);
+  auto buffer = soc.get_send_buffer_view();
+  REQUIRE(buffer.has_value());
+
+  SUBCASE("the callback receives cancellation and zero bytes") {
+    buffer->length = 1;
+    soc.close();
+
+    std::promise<std::pair<std::error_code, std::size_t>> completion;
+    auto result = completion.get_future();
+    soc.post_send(*buffer, [&](auto res) {
+      completion.set_value(res);
+    });
+
+    REQUIRE(result.wait_for(std::chrono::seconds{1}) ==
+            std::future_status::ready);
+    auto [ec, len] = result.get();
+    CHECK(ec == std::errc::operation_canceled);
+    CHECK(len == 0);
+  }
+
+  SUBCASE("a combined send wakes the waiting writer") {
+    // One send is in flight and a small message is buffered for its callback.
+    state->send_cb_.push(
+        coro_io::detail::async_send_callback_helper{{}, {}, state});
+    soc.consume_send_buffer(1);
+
+    std::promise<std::error_code> completion;
+    auto result = completion.get_future();
+    soc.waiting_write_over().start([&](auto&& ec) {
+      completion.set_value(ec.value());
+    });
+    REQUIRE(state->wait_promise_.has_value());
+
+    // Deliver the first send's successful completion only after close.
+    soc.close();
+    state->resume({{}, 1}, state->send_cb_.pop());
+
+    if (result.wait_for(std::chrono::seconds{1}) ==
+        std::future_status::timeout) {
+      state->wake_up_if_is_waiting(std::make_error_code(std::errc::timed_out));
+      FAIL("waiting_write_over did not resume after the combined send");
+    }
+    CHECK(result.get() == std::errc::operation_canceled);
+    CHECK(state->send_buffer_data_size_ == 0);
+    CHECK(state->send_queue_.size() == 1);
+  }
+  CHECK(soc.sent_request_count() == 0);
 }
 
 TEST_CASE_FIXTURE(echo_fixture, "test socket io") {
