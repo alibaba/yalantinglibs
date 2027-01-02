@@ -5,6 +5,8 @@
 #include <asio/buffer.hpp>
 #include <system_error>
 #include <thread>
+#include <type_traits>
+#include <utility>
 
 #ifdef CINATRA_ENABLE_SSL
 #include <openssl/ssl.h>
@@ -55,7 +57,12 @@ class coro_http_connection
     buffers_.reserve(3);
   }
 
-  ~coro_http_connection() { close(); }
+  ~coro_http_connection() {
+    if (!has_closed_ && socket_wrapper_.socket()) {
+      std::error_code ec;
+      socket_wrapper_.socket()->close(ec);
+    }
+  }
 
 #ifdef CINATRA_ENABLE_SSL
   bool init_ssl(
@@ -512,6 +519,7 @@ class coro_http_connection
     head_buf_.sputn(msg.data(), msg.size());
   }
   async_simple::coro::Lazy<void> start(bool has_shake = false) {
+    auto io_executor = executor_->get_asio_executor();
     std::chrono::system_clock::time_point start{};
     std::chrono::system_clock::time_point mid{};
     while (true) {
@@ -644,6 +652,9 @@ class coro_http_connection
       else {
         if (auto coro_handler = router_.get_coro_handler(key); coro_handler) {
           co_await router_.route_coro(coro_handler, request_, response_, key);
+          if (!io_executor.running_in_this_thread()) {
+            co_await coro_io::dispatch(io_executor);
+          }
         }
         else {
           bool is_exist = false;
@@ -676,6 +687,9 @@ class coro_http_connection
             if (is_coro_exist) {
               if (coro_handler) {
                 co_await coro_handler(request_, response_);
+                if (!io_executor.running_in_this_thread()) {
+                  co_await coro_io::dispatch(io_executor);
+                }
               }
               else {
                 response_.set_status(status_type::not_found);
@@ -693,6 +707,9 @@ class coro_http_connection
                     auto coro_handler = std::get<1>(pair);
                     if (coro_handler) {
                       co_await coro_handler(request_, response_);
+                      if (!io_executor.running_in_this_thread()) {
+                        co_await coro_io::dispatch(io_executor);
+                      }
                       is_matched_regex_router = true;
                     }
                   }
@@ -720,6 +737,9 @@ class coro_http_connection
               if (!is_matched_regex_router) {
                 if (default_handler_) {
                   co_await default_handler_(request_, response_);
+                  if (!io_executor.running_in_this_thread()) {
+                    co_await coro_io::dispatch(io_executor);
+                  }
                 }
                 else {
                   // not found
@@ -792,6 +812,9 @@ class coro_http_connection
                 if (auto coro_handler = router_.get_coro_handler(next_key);
                     coro_handler) {
                   co_await router_.route_coro(coro_handler, req, resp, key);
+                  if (!io_executor.running_in_this_thread()) {
+                    co_await coro_io::dispatch(io_executor);
+                  }
                 }
                 else {
                   resp.set_status(status_type::not_found);
@@ -1227,21 +1250,36 @@ class coro_http_connection
   template <typename AsioBuffer>
   async_simple::coro::Lazy<std::pair<std::error_code, size_t>> async_read(
       AsioBuffer &&buffer, size_t size_to_read) noexcept {
+    // Capture temporaries before the lazy coroutine suspends.
+    std::conditional_t<std::is_lvalue_reference_v<AsioBuffer>, AsioBuffer,
+                       std::remove_reference_t<AsioBuffer>>
+        buf = std::forward<AsioBuffer>(buffer);
+    return async_read_impl<decltype(buf)>(std::forward<decltype(buf)>(buf),
+                                          size_to_read);
+  }
+
+  template <typename AsioBuffer>
+  async_simple::coro::Lazy<std::pair<std::error_code, size_t>> async_read_impl(
+      AsioBuffer buf, size_t size_to_read) noexcept {
+    auto io_executor = executor_->get_asio_executor();
+    if (!io_executor.running_in_this_thread()) {
+      co_await coro_io::dispatch(io_executor);
+    }
 #ifdef INJECT_FOR_HTTP_SEVER_TEST
     if (read_failed_forever_) {
-      return async_read_failed();
+      co_return co_await async_read_failed();
     }
 #endif
     set_last_time();
 #ifdef CINATRA_ENABLE_SSL
     if (socket_wrapper_.use_ssl()) {
-      return coro_io::async_read(*socket_wrapper_.ssl_stream(), buffer,
-                                 size_to_read);
+      co_return co_await coro_io::async_read(*socket_wrapper_.ssl_stream(), buf,
+                                             size_to_read);
     }
     else {
 #endif
-      return coro_io::async_read(*socket_wrapper_.socket(), buffer,
-                                 size_to_read);
+      co_return co_await coro_io::async_read(*socket_wrapper_.socket(), buf,
+                                             size_to_read);
 #ifdef CINATRA_ENABLE_SSL
     }
 #endif
@@ -1249,20 +1287,26 @@ class coro_http_connection
 
   template <typename AsioBuffer>
   async_simple::coro::Lazy<std::pair<std::error_code, size_t>> async_write(
-      AsioBuffer &&buffer) {
+      AsioBuffer buffer) {
+    auto io_executor = executor_->get_asio_executor();
+    if (!io_executor.running_in_this_thread()) {
+      co_await coro_io::dispatch(io_executor);
+    }
 #ifdef INJECT_FOR_HTTP_SEVER_TEST
     if (write_failed_forever_) {
-      return async_write_failed();
+      co_return co_await async_write_failed();
     }
 #endif
     set_last_time();
 #ifdef CINATRA_ENABLE_SSL
     if (socket_wrapper_.use_ssl()) {
-      return coro_io::async_write(*socket_wrapper_.ssl_stream(), buffer);
+      co_return co_await coro_io::async_write(*socket_wrapper_.ssl_stream(),
+                                              std::move(buffer));
     }
     else {
 #endif
-      return coro_io::async_write(*socket_wrapper_.socket(), buffer);
+      co_return co_await coro_io::async_write(*socket_wrapper_.socket(),
+                                              std::move(buffer));
 #ifdef CINATRA_ENABLE_SSL
     }
 #endif
@@ -1271,16 +1315,20 @@ class coro_http_connection
   template <typename AsioBuffer>
   async_simple::coro::Lazy<std::pair<std::error_code, size_t>> async_read_until(
       AsioBuffer &buffer, asio::string_view delim) noexcept {
+    auto io_executor = executor_->get_asio_executor();
+    if (!io_executor.running_in_this_thread()) {
+      co_await coro_io::dispatch(io_executor);
+    }
     set_last_time();
 #ifdef CINATRA_ENABLE_SSL
     if (socket_wrapper_.use_ssl()) {
-      return coro_io::async_read_until(*socket_wrapper_.ssl_stream(), buffer,
-                                       delim);
+      co_return co_await coro_io::async_read_until(
+          *socket_wrapper_.ssl_stream(), buffer, delim);
     }
     else {
 #endif
-      return coro_io::async_read_until(*socket_wrapper_.socket(), buffer,
-                                       delim);
+      co_return co_await coro_io::async_read_until(*socket_wrapper_.socket(),
+                                                   buffer, delim);
 #ifdef CINATRA_ENABLE_SSL
     }
 #endif
@@ -1303,8 +1351,12 @@ class coro_http_connection
       return;
     }
     if (socket_wrapper_.socket()) {
-      asio::dispatch(socket_wrapper_.socket()->get_executor(),
-                     [this, need_cb, self = shared_from_this()] {
+      asio::dispatch(executor_->get_asio_executor(),
+                     [this, need_cb, weak = weak_from_this()] {
+                       auto self = weak.lock();
+                       if (!self || has_closed_) {
+                         return;
+                       }
                        std::error_code ec;
                        socket_wrapper_.socket()->shutdown(
                            asio::socket_base::shutdown_both, ec);

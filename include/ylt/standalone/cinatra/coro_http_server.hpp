@@ -1,5 +1,6 @@
 #pragma once
 
+#include <condition_variable>
 #include <memory>
 #include <optional>
 
@@ -210,6 +211,7 @@ class coro_http_server {
     auto future = promise.getFuture();
 
     if (!errc_) {
+      accepting_ = true;
       if (out_ctx_ == nullptr) {
         std::lock_guard lock(thd_mtx_);
         thd_ = std::thread([this] {
@@ -245,26 +247,30 @@ class coro_http_server {
   // only call once, not thread safe.
   void stop() {
     {
-      std::lock_guard lock(thd_mtx_);
-      if (out_ctx_ == nullptr && !thd_.joinable()) {
+      std::scoped_lock lock(conn_state_->mtx);
+      if (conn_state_->stopping) {
         return;
       }
+      conn_state_->stopping = true;
+      check_timer_.cancel();
     }
 
-    stop_timer_ = true;
+    if (accepting_) {
+      close_acceptor();
+    }
 
-    close_acceptor();
-
-    // close current connections.
     {
-      std::scoped_lock lock(*conn_mtx_);
-      for (auto& conn : connections_) {
+      std::unique_lock lock(conn_state_->mtx);
+      for (auto& conn : conn_state_->connections) {
         conn.second->close(false);
       }
-      connections_.clear();
+      conn_state_->connections.clear();
+      conn_state_->done.wait(lock, [this] {
+        return conn_state_->active == 0;
+      });
     }
 
-    if (out_ctx_ == nullptr) {
+    if (out_ctx_ == nullptr && thd_.joinable()) {
       CINATRA_LOG_INFO << "wait for server's thread-pool finish all work.";
       pool_->stop();
 
@@ -708,6 +714,10 @@ class coro_http_server {
   void set_timeout_duration(
       std::chrono::steady_clock::duration timeout_duration) {
     if (timeout_duration > std::chrono::steady_clock::duration::zero()) {
+      std::scoped_lock lock(conn_state_->mtx);
+      if (conn_state_->stopping) {
+        return;
+      }
       need_check_ = true;
       timeout_duration_ = timeout_duration;
       start_check_timer();
@@ -723,8 +733,8 @@ class coro_http_server {
   }
 
   size_t connection_count() {
-    std::scoped_lock lock(*conn_mtx_);
-    return connections_.size();
+    std::scoped_lock lock(conn_state_->mtx);
+    return conn_state_->connections.size();
   }
 
   std::string_view address() { return address_; }
@@ -806,7 +816,7 @@ class coro_http_server {
                            std::string_view head_msg) {
     auto conn = accept_impl(std::move(soc), true);
     conn->add_head(head_msg);
-    start_one(conn, true).via(conn->get_executor()).detach();
+    start_one(std::move(conn), true);
   }
 
  private:
@@ -855,21 +865,14 @@ class coro_http_server {
     }
 #endif  // YLT_ENABLE_NTLS
 #endif
-    std::weak_ptr<std::mutex> weak(conn_mtx_);
     conn->set_quit_callback(
-        [this, weak](const uint64_t& id) {
-          auto mtx = weak.lock();
-          if (mtx) {
-            std::scoped_lock lock(*mtx);
-            if (!connections_.empty())
-              connections_.erase(id);
+        [weak = std::weak_ptr(conn_state_)](const uint64_t& id) {
+          if (auto state = weak.lock()) {
+            std::scoped_lock lock(state->mtx);
+            state->connections.erase(id);
           }
         },
         conn_id);
-    {
-      std::scoped_lock lock(*conn_mtx_);
-      connections_.emplace(conn_id, conn);
-    }
     return conn;
   }
 
@@ -917,19 +920,53 @@ class coro_http_server {
                           << " (client filter passed)";
       }
 
-      auto conn =
-          accept_impl(coro_io::socket_wrapper_t{std::move(socket), executor});
-      start_one(conn).via(conn->get_executor()).detach();
+      start_one(
+          accept_impl(coro_io::socket_wrapper_t{std::move(socket), executor}));
     }
   }
-  async_simple::coro::Lazy<void> start_one(
-      std::shared_ptr<coro_http_connection> conn) noexcept {
-    co_await conn->start();
+
+  static async_simple::coro::Lazy<void> run_connection(
+      coro_http_connection& conn, bool has_shake) {
+    auto io_executor = conn.get_executor()->get_asio_executor();
+    bool failed = false;
+    try {
+      co_await conn.start(has_shake);
+    } catch (...) {
+      failed = true;
+    }
+    if (!io_executor.running_in_this_thread()) {
+      co_await coro_io::dispatch(io_executor);
+    }
+    if (failed) {
+      conn.close();
+    }
   }
 
-  async_simple::coro::Lazy<void> start_one(
-      std::shared_ptr<coro_http_connection> conn, bool has_shake) noexcept {
-    co_await conn->start(has_shake);
+  void start_one(std::shared_ptr<coro_http_connection> conn,
+                 bool has_shake = false) {
+    auto executor = conn->get_executor();
+    auto work = asio::make_work_guard(executor->get_asio_executor());
+    {
+      std::scoped_lock lock(conn_state_->mtx);
+      if (conn_state_->stopping) {
+        return;
+      }
+      conn_state_->connections.emplace(conn->conn_id(), conn);
+      ++conn_state_->active;
+    }
+
+    auto task = run_connection(*conn, has_shake);
+    std::move(task).via(executor).start(
+        [state = conn_state_, work = std::move(work),
+         conn = std::move(conn)](auto&&) mutable {
+          // The socket must be destroyed while its io_context is still alive.
+          conn.reset();
+          work.reset();
+          std::scoped_lock lock(state->mtx);
+          if (--state->active == 0) {
+            state->done.notify_all();
+          }
+        });
   }
 
   void close_acceptor() {
@@ -951,13 +988,18 @@ class coro_http_server {
     }
   }
 
+  // The state mutex serializes timer operations with stop().
   void start_check_timer() {
     check_timer_.expires_after(check_duration_);
-    check_timer_.async_wait([this](auto ec) {
-      if (ec || stop_timer_) {
+    check_timer_.async_wait([this, weak = std::weak_ptr(conn_state_)](auto ec) {
+      auto state = weak.lock();
+      if (ec || !state) {
         return;
       }
-
+      std::scoped_lock lock(state->mtx);
+      if (state->stopping) {
+        return;
+      }
       check_timeout();
       start_check_timer();
     });
@@ -965,21 +1007,14 @@ class coro_http_server {
 
   void check_timeout() {
     auto cur_time = std::chrono::system_clock::now();
-
-    std::unordered_map<uint64_t, std::shared_ptr<coro_http_connection>> conns;
-
-    {
-      std::scoped_lock lock(*conn_mtx_);
-      for (auto it = connections_.begin();
-           it != connections_.end();)  // no "++"!
-      {
-        if (cur_time - it->second->get_last_rwtime() > timeout_duration_) {
-          it->second->close(false);
-          connections_.erase(it++);
-        }
-        else {
-          ++it;
-        }
+    auto& connections = conn_state_->connections;
+    for (auto it = connections.begin(); it != connections.end();) {
+      if (cur_time - it->second->get_last_rwtime() > timeout_duration_) {
+        it->second->close(false);
+        it = connections.erase(it);
+      }
+      else {
+        ++it;
       }
     }
   }
@@ -1187,18 +1222,24 @@ class coro_http_server {
   std::mutex thd_mtx_;
   std::promise<void> acceptor_close_waiter_;
   std::promise<void> acceptor_v4_close_waiter_;
+  bool accepting_ = false;
   bool no_delay_ = true;
 
-  uint64_t conn_id_ = 0;
-  std::unordered_map<uint64_t, std::shared_ptr<coro_http_connection>>
-      connections_;
-  std::shared_ptr<std::mutex> conn_mtx_ = std::make_shared<std::mutex>();
+  std::atomic<uint64_t> conn_id_ = 0;
+  struct conn_state_t {
+    std::mutex mtx;
+    std::condition_variable done;
+    size_t active = 0;
+    bool stopping = false;
+    std::unordered_map<uint64_t, std::shared_ptr<coro_http_connection>>
+        connections;
+  };
+  std::shared_ptr<conn_state_t> conn_state_ = std::make_shared<conn_state_t>();
   std::chrono::steady_clock::duration check_duration_ =
       std::chrono::seconds(15);
   std::chrono::steady_clock::duration timeout_duration_{};
   asio::steady_timer check_timer_;
   bool need_check_ = false;
-  std::atomic<bool> stop_timer_ = false;
 
   std::string static_dir_router_path_ = "";
   std::string static_dir_ = "";
