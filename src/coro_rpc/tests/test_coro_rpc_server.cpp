@@ -594,6 +594,9 @@ TEST_CASE("testing coro rpc subserver") {
   CHECK_MESSAGE(result.status == (int)coro_http::status_type::ok,
                 result.status);
   CHECK_MESSAGE(result.resp_body == http_body, result.resp_body);
+  // Stop while the transferred HTTP connection is still alive.
+  REQUIRE_FALSE(cli.has_closed());
+  server.stop();
 }
 #ifdef YLT_ENABLE_SSL
 TEST_CASE("testing coro rpc ssl subserver") {

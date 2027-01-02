@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <exception>
 #include <filesystem>
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -410,6 +411,9 @@ class coro_rpc_server_base {
         conns_.clear();
       }
 
+      if (subserver_stop_) {
+        subserver_stop_();
+      }
       ELOG_INFO << "wait for server's thread-pool finish all work.";
       pool_.stop();
       ELOG_INFO << "server's thread-pool finished.";
@@ -440,8 +444,21 @@ class coro_rpc_server_base {
                          std::string_view magic_number, ServerType&... server)>
           dispatcher,
       std::unique_ptr<ServerType>... server) {
-    connection_transfer_ = [dispatcher = std::move(dispatcher),
-                            server = std::make_tuple(std::move(server)...)](
+    auto servers = std::make_shared<std::tuple<std::unique_ptr<ServerType>...>>(
+        std::move(server)...);
+    subserver_stop_ = [servers] {
+      auto stop_one = [](auto& ptr) {
+        if constexpr (requires { ptr->stop(); }) {
+          ptr->stop();
+        }
+      };
+      std::apply(
+          [&](auto&... ptr) {
+            (stop_one(ptr), ...);
+          },
+          *servers);
+    };
+    connection_transfer_ = [dispatcher = std::move(dispatcher), servers](
                                coro_io::socket_wrapper_t&& socket,
                                std::string_view magic_number,
                                int index = -1) mutable {
@@ -449,7 +466,7 @@ class coro_rpc_server_base {
           [&dispatcher, &socket, magic_number](auto&... server) {
             dispatcher(std::move(socket), magic_number, *server...);
           },
-          server);
+          *servers);
     };
   }
 
@@ -803,6 +820,7 @@ class coro_rpc_server_base {
   async_simple::util::move_only_function<void(coro_io::socket_wrapper_t&& soc,
                                               std::string_view magic_number)>
       connection_transfer_;
+  std::function<void()> subserver_stop_;
 
 #ifdef YLT_ENABLE_SSL
   asio::ssl::context context_{asio::ssl::context::sslv23};

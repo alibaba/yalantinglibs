@@ -1,3 +1,4 @@
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <fstream>
@@ -13,6 +14,7 @@
 
 #include "asio/io_context.hpp"
 #include "asio/ip/v6_only.hpp"
+#include "asio/steady_timer.hpp"
 #include "async_simple/coro/Lazy.h"
 #include "async_simple/coro/SyncAwait.h"
 #include "doctest.h"
@@ -113,6 +115,111 @@ TEST_CASE("coro_io post") {
     CHECK(e.what() == std::string("e"));
     CINATRA_LOG_DEBUG << e.what() << "\n";
   }
+}
+
+TEST_CASE("http stop waits for a route suspended on another pool") {
+  asio::io_context ctx;
+  std::unique_ptr<coro_http_server> server;
+  SUBCASE("server pool") {
+    server = std::make_unique<coro_http_server>(1, 0, "127.0.0.1");
+  }
+  SUBCASE("external context") {
+    server = std::make_unique<coro_http_server>(ctx, 0, "127.0.0.1");
+  }
+
+  std::promise<void> entered, release;
+  std::weak_ptr<coro_http_connection> connection;
+  std::atomic<bool> resumed{false};
+  server->set_http_handler<GET>(
+      "/",
+      [&](coro_http_request& req,
+          coro_http_response& resp) -> async_simple::coro::Lazy<void> {
+        connection = req.get_conn()->weak_from_this();
+        co_await coro_io::post(
+            [&] {
+              entered.set_value();
+              release.get_future().wait();
+            },
+            coro_io::get_global_executor());
+        resumed.store(true, std::memory_order_release);
+        resp.set_status_and_content(status_type::ok, "done");
+      });
+
+  auto started = server->async_start();
+  REQUIRE(!started.hasResult());
+  std::thread runner([&] {
+    ctx.run();
+  });
+  asio::io_context client_ctx;
+  asio::ip::tcp::socket client(client_ctx);
+  client.connect({asio::ip::address_v4::loopback(), server->port()});
+  asio::write(client, asio::buffer(std::string_view(
+                          "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")));
+  entered.get_future().wait();
+  client.shutdown(asio::ip::tcp::socket::shutdown_send);
+
+  auto stopped = std::async(std::launch::async, [server = std::move(server),
+                                                 &resumed]() mutable {
+    server->stop();
+    bool resumed_before_stop_returned = resumed.load(std::memory_order_acquire);
+    server.reset();
+    return resumed_before_stop_returned;
+  });
+  // EOF confirms that stop() closed the server socket while the route waits.
+  char byte;
+  asio::error_code ec;
+  client.read_some(asio::buffer(&byte, 1), ec);
+  CHECK(ec == asio::error::eof);
+  client.close();
+  CHECK(stopped.wait_for(0s) == std::future_status::timeout);
+  release.set_value();
+  CHECK(stopped.get());
+  CHECK(connection.expired());
+  runner.join();
+  CHECK(ctx.stopped());
+}
+
+TEST_CASE("http timeout callback can run after server destruction") {
+  asio::io_context ctx;
+  bool poll_before_destruction = false;
+  {
+    coro_http_server server(ctx, 0, "127.0.0.1");
+    SUBCASE("expired timer") {
+      // Let the reactor queue both expirations, then consume only the gate.
+      asio::steady_timer gate(ctx);
+      gate.expires_after(0ms);
+      bool gate_expired = false;
+      gate.async_wait([&](auto ec) {
+        gate_expired = !ec;
+      });
+      server.set_check_duration(0ms);
+      server.set_timeout_duration(1s);
+      auto now = std::chrono::steady_clock::now();
+      while (std::chrono::steady_clock::now() <= now) {
+        std::this_thread::yield();
+      }
+      REQUIRE(ctx.run_one() == 1);
+      REQUIRE(gate_expired);
+
+      SUBCASE("after stop") { poll_before_destruction = true; }
+      SUBCASE("after destruction") {}
+    }
+    SUBCASE("pending timer") {
+      server.set_check_duration(1h);
+      server.set_timeout_duration(1s);
+      asio::post(ctx, [] {
+      });
+      REQUIRE(ctx.run_one() == 1);
+    }
+    server.stop();
+    if (poll_before_destruction) {
+      CHECK(ctx.poll() == 1);
+    }
+  }
+  if (!poll_before_destruction) {
+    CHECK(ctx.poll() == 1);
+  }
+  CHECK(ctx.stopped());
 }
 
 TEST_CASE("coro_server example, will block") {
