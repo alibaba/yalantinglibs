@@ -2924,10 +2924,10 @@ class ConcurrentQueue {
       // empty (all other remaining blocks must be completely full).
 
 #ifdef MOODYCAMEL_CPP11_THREAD_LOCAL_SUPPORTED
-      // Unregister ourselves for thread termination notification
-      if (!this->inactive.load(std::memory_order_relaxed)) {
-        details::ThreadExitNotifier::unsubscribe(&threadExitListener);
-      }
+      // Unregister ourselves for thread termination notification.
+      // Local patch tracked upstream:
+      // https://github.com/cameron314/concurrentqueue/pull/473
+      details::ThreadExitNotifier::unsubscribe(&threadExitListener);
 #endif
 
       // Destroy all remaining elements!

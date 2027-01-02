@@ -101,4 +101,43 @@ TEST_CASE("Implicit producer reuses a block drained by two consumers") {
   }
 }
 
+#ifdef MOODYCAMEL_CPP11_THREAD_LOCAL_SUPPORTED
+TEST_CASE("Queue destruction during implicit producer thread exit") {
+  auto queue = std::make_unique<mc::ConcurrentQueue<int>>();
+  const auto deadline = clock_type::now() + std::chrono::seconds(5);
+  std::atomic<bool> enqueued{false};
+  bool success = false;
+  std::atomic<bool> traversing{false};
+  // Listeners run in reverse registration order. This callback runs just
+  // after the notifier reads the now inactive producer's next pointer.
+  mc::details::ThreadExitListener marker{};
+  marker.callback = [](void* data) {
+    static_cast<std::atomic<bool>*>(data)->store(true,
+                                                 std::memory_order_relaxed);
+  };
+  marker.userData = &traversing;
+  std::thread producer([&] {
+    mc::details::ThreadExitNotifier::subscribe(&marker);
+    success = queue->enqueue(42);
+    enqueued.store(true, std::memory_order_release);
+  });
+
+  while (!enqueued.load(std::memory_order_acquire) &&
+         clock_type::now() < deadline) {
+    std::this_thread::yield();
+  }
+  // Publish the enqueue, but leave synchronization with the traversal to
+  // the producer destructor's unsubscribe.
+  while (!traversing.load(std::memory_order_relaxed) &&
+         clock_type::now() < deadline) {
+    std::this_thread::yield();
+  }
+  const bool observed_traversal = traversing.load(std::memory_order_relaxed);
+  queue.reset();
+  producer.join();
+  REQUIRE(enqueued.load(std::memory_order_relaxed));
+  CHECK(observed_traversal);
+  CHECK(success);
+}
+#endif
 }  // namespace
