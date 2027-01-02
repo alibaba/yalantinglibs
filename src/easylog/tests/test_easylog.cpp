@@ -15,7 +15,12 @@
  */
 #include <ylt/util/time_util.h>
 
+#include <atomic>
 #include <filesystem>
+#include <future>
+#include <memory>
+#include <set>
+#include <thread>
 #include <ylt/easylog.hpp>
 
 #include "doctest.h"
@@ -268,4 +273,224 @@ TEST_CASE("async_file") {
   auto s = get_last_line(async_file);
   CHECK(s.rfind("he string that should be saved in the file 7.") !=
         std::string::npos);
+}
+
+TEST_CASE("immediate async stop writes and flushes the first record") {
+  const std::string filename = "immediate_stop.txt";
+  for (int i = 0; i < 32; ++i) {
+    std::filesystem::remove(filename);
+    auto marker = "immediate stop " + std::to_string(i);
+    appender sink(filename, true, false, 0, 0, false);
+    record_t record(std::chrono::system_clock::now(), Severity::INFO, "");
+    record << marker;
+    sink.write(std::move(record));
+    sink.stop();
+    CHECK(get_last_line(filename).ends_with(marker));
+  }
+}
+
+TEST_CASE("each concurrent stop waits for the async file to be flushed") {
+  constexpr size_t id = 903;
+  const std::string filename = "concurrent_stop.txt";
+  std::filesystem::remove(filename);
+  init_log<id>(Severity::INFO, filename, true, false);
+  std::promise<void> start;
+  auto go = start.get_future().share();
+  auto stop = [&] {
+    go.wait();
+    stop_async_log<id>();
+    return get_last_line(filename);
+  };
+  auto first = std::async(std::launch::async, stop);
+  auto second = std::async(std::launch::async, stop);
+  MELOG_INFO(id) << "before stop";
+  start.set_value();
+  CHECK(first.get().ends_with("before stop"));
+  CHECK(second.get().ends_with("before stop"));
+  logger<id>::instance().shutdown();
+}
+
+template <size_t Id>
+struct flush_on_destroy {
+  explicit flush_on_destroy(std::atomic<bool>& done) : done(done) {}
+  ~flush_on_destroy() {
+    flush<Id>();
+    MELOG_INFO(Id) << "destroying callback";
+    logger<Id>::instance().shutdown();
+    done = true;
+  }
+  std::atomic<bool>& done;
+};
+
+TEST_CASE("a second shutdown waits for the first to drain the file") {
+  constexpr size_t id = 904;
+  const std::string filename = "second_shutdown.txt";
+  std::filesystem::remove(filename);
+  init_log<id>(Severity::INFO, filename, true, false);
+  auto& log = logger<id>::instance();
+  std::future<void> first, second;
+  std::promise<void> started;
+  std::atomic<bool> destroyed{false};
+  bool last_called = false;
+  log.add_appender([&](record_t&) {
+    first = std::async(std::launch::async, [&] {
+      log.shutdown();
+    });
+    while (log.check_severity(Severity::INFO)) {
+      std::this_thread::yield();
+    }
+    second = std::async(std::launch::async, [&] {
+      started.set_value();
+      log.shutdown();
+    });
+    started.get_future().wait();
+    // The current record cannot be queued until this callback returns.
+    CHECK(second.wait_for(std::chrono::milliseconds(50)) ==
+          std::future_status::timeout);
+    log.shutdown();  // Reentrant callers must not wait on their own write.
+  });
+  log.add_appender([&, guard = std::make_shared<flush_on_destroy<id>>(
+                           destroyed)](record_t&) {
+    last_called = true;
+  });
+  MELOG_INFO(id) << "last admitted record";
+  second.get();
+  CHECK(last_called);
+  CHECK(destroyed.load());
+  CHECK(get_last_line(filename).ends_with("last admitted record"));
+  first.get();
+}
+
+TEST_CASE("external shutdown waits for the callback that started shutdown") {
+  constexpr size_t id = 905;
+  init_log<id>(Severity::INFO, "", true, false);
+  auto& log = logger<id>::instance();
+  std::atomic<bool> destroyed{false};
+  bool last_called = false;
+  std::promise<void> started;
+  std::future<bool> waiter;
+  log.add_appender([&, guard = std::make_shared<flush_on_destroy<id>>(
+                           destroyed)](record_t&) {
+    log.shutdown();
+    waiter = std::async(std::launch::async, [&] {
+      started.set_value();
+      log.shutdown();
+      return destroyed.load();
+    });
+    started.get_future().wait();
+    CHECK(waiter.wait_for(std::chrono::milliseconds(50)) ==
+          std::future_status::timeout);
+  });
+  log.add_appender([&](record_t&) {
+    last_called = true;
+  });
+  MELOG_INFO(id) << "close from callback";
+  CHECK(waiter.get());
+  CHECK_FALSE(last_called);
+}
+
+TEST_CASE("shutdown inside an appender waits only for other threads") {
+  constexpr size_t id = 902;
+  init_log<id>(Severity::INFO, "", true, false);
+  auto& log = logger<id>::instance();
+  std::atomic<bool> admitted{false};
+  std::atomic<bool> shutdown_done{false};
+  auto alive = std::make_shared<bool>(false);
+  log.add_appender([&, alive](record_t& record) {
+    if (record.get_message() == "other") {
+      admitted = true;
+      while (log.check_severity(Severity::WARN)) {
+        std::this_thread::yield();
+      }
+    }
+    else if (record.get_message() == "outer") {
+      MELOG_WARN(id) << "inner";
+      *alive = true;
+    }
+    else {
+      log.shutdown();
+    }
+  });
+  std::thread other([&] {
+    MELOG_WARN(id) << "other";
+    while (!shutdown_done) {
+      std::this_thread::yield();
+    }
+  });
+  while (!admitted) {
+    std::this_thread::yield();
+  }
+  MELOG_WARN(id) << "outer";
+  shutdown_done = true;
+  other.join();
+  CHECK(*alive);
+  CHECK(alive.use_count() == 1);
+  CHECK_FALSE(log.check_severity(Severity::WARN));
+}
+
+TEST_CASE("shutdown drains concurrent writers and rejects late logs") {
+  constexpr size_t id = 901;
+  const std::string filename = "concurrent_shutdown.txt";
+  std::filesystem::remove(filename);
+  init_log<id>(Severity::INFO, filename, true, false);
+  auto& log = logger<id>::instance();
+  std::atomic<int> calls{0};
+  std::atomic<bool> shutdown_done{false};
+  constexpr int writers = 4;
+  constexpr int iterations = 1000;
+  log.add_appender([&](record_t& record) {
+    ++calls;
+    if (record.get_message().starts_with("entry=in flight ")) {
+      // Keep these writers admitted until shutdown closes the gate.
+      while (log.check_severity(Severity::WARN)) {
+        std::this_thread::yield();
+      }
+    }
+  });
+
+  std::vector<std::thread> threads;
+  std::set<std::string> expected;
+  for (int i = 0; i < writers; ++i) {
+    for (int j = 0; j < iterations; ++j) {
+      expected.insert(std::to_string(i) + "-" + std::to_string(j));
+    }
+    expected.insert("in flight " + std::to_string(i));
+    threads.emplace_back([&, i] {
+      for (int j = 0; j < iterations; ++j) {
+        MELOG_WARN(id) << "entry=" << i << "-" << j;
+      }
+      MELOG_WARN(id) << "entry=in flight " << i;
+      log.flush();
+      MELOG_WARN(id) << "late";
+      while (!shutdown_done.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+    });
+  }
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (calls.load() < writers * (iterations + 1) &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::yield();
+  }
+  log.shutdown();
+  shutdown_done.store(true, std::memory_order_release);
+  for (auto& thread : threads) {
+    thread.join();
+  }
+  CHECK(calls.load() == writers * (iterations + 1));
+  std::ifstream file(filename);
+  REQUIRE(file.is_open());
+  std::string line;
+  while (std::getline(file, line)) {
+    const std::string_view marker = "entry=";
+    auto pos = line.find(marker);
+    REQUIRE(pos != std::string::npos);
+    REQUIRE(expected.erase(line.substr(pos + marker.size())) == 1);
+  }
+  CHECK(expected.empty());
+  CHECK_FALSE(log.check_severity(Severity::CRITICAL));
+  int evaluated = 0;
+  MELOG_WARN(id) << ++evaluated;
+  CHECK(evaluated == 0);
+  log.shutdown();
 }

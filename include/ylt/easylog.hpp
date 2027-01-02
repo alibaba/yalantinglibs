@@ -16,7 +16,10 @@
 #pragma once
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <functional>
+#include <mutex>
+#include <new>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -48,51 +51,70 @@ template <size_t Id = 0>
 class logger {
  public:
   static logger<Id> &instance() {
-    static logger<Id> instance;
-    return instance;
+    // Detached threads may still check the log level after static shutdown.
+    alignas(logger) static unsigned char storage[sizeof(logger)];
+    static auto *inst = [] {
+      struct shutdown_guard {
+        logger *log;
+        ~shutdown_guard() { log->shutdown(true); }
+      };
+      static shutdown_guard guard{::new (storage) logger};
+      return guard.log;
+    }();
+    return *inst;
   }
 
-  void operator+=(record_t &record) {
-    if (has_destruct_) [[unlikely]] {
-      return;
-    }
-
-    write(record);
-  }
+  void operator+=(record_t &record) { write(record); }
 
   void apply_extra_appenders(record_t &record) {
     if (!appenders_.empty()) [[unlikely]] {
       for (auto &app : appenders_) {
         app(record);
+        if (defer_clear_appenders_) [[unlikely]] {
+          break;
+        }
       }
     }
   }
 
   void write(record_t &record) {
-    if (async_ && appender_) {
+    {
+      writer_guard guard(*this);
+      if (!guard.admitted) [[unlikely]] {
+        return;
+      }
       apply_extra_appenders(record);
-      append_record(std::move(record));
+      const bool critical = record.get_severity() == Severity::CRITICAL;
+      if (async_) {
+        if (appender_) {
+          append_record(std::move(record));
+        }
+      }
+      else {
+        append_format(record);
+      }
+      if (!critical) {
+        return;
+      }
+      // The async worker flushes its own stream after draining the queue.
+      if (!async_ && appender_) {
+        appender_->flush();
+      }
     }
-    else {
-      apply_extra_appenders(record);
-      append_format(record);
-    }
-
-    if (record.get_severity() == Severity::CRITICAL) {
+    // std::exit runs the shutdown guard without unwinding this stack.
 #if __cpp_lib_stacktrace && __cplusplus >= 202302L
-      std::cerr << std::stacktrace::current() << std::endl;
+    std::cerr << std::stacktrace::current() << std::endl;
 #else
-      auto str = ylt::util::b_stacktrace_get_string();
-      std::cerr << str << std::endl;
-      free(str);
+    auto str = ylt::util::b_stacktrace_get_string();
+    std::cerr << str << std::endl;
+    free(str);
 #endif
-      flush();
-      std::exit(EXIT_FAILURE);
-    }
+    std::exit(EXIT_FAILURE);
   }
 
   void flush() {
-    if (appender_) {
+    writer_guard guard(*this);
+    if (guard.admitted && appender_) {
       appender_->flush();
     }
   }
@@ -113,7 +135,8 @@ class logger {
   }
 
   bool check_severity(Severity severity) {
-    return severity >= min_severity_.load(std::memory_order::relaxed);
+    return !(state_.load(std::memory_order_relaxed) & kStopping) &&
+           severity >= min_severity_.load(std::memory_order::relaxed);
   }
 
   bool check_tm(std::chrono::system_clock::time_point tm) {
@@ -131,7 +154,8 @@ class logger {
   }
 
   void stop_async_log() {
-    if (appender_) {
+    writer_guard guard(*this);
+    if (guard.admitted && appender_) {
       appender_->stop();
     }
   }
@@ -159,9 +183,123 @@ class logger {
 
   void set_async(bool enable) { async_ = enable; }
   bool get_async() { return async_; }
-  ~logger() { has_destruct_ = true; }
+
+  void shutdown(bool from_exit = false) {
+    if (from_exit) {
+      // std::exit never unwinds this thread's writers. Release their counts
+      // without destroying callbacks that are still on the stack.
+      const bool had_deferred = std::exchange(defer_clear_appenders_, false);
+      const auto abandoned = std::exchange(local_writers(), 0);
+      if (had_deferred || abandoned != 0) {
+        std::lock_guard lock(shutdown_mutex_);
+        abandon_appenders_ = true;
+        if (abandoned != 0) {
+          state_.fetch_sub(abandoned * kWriterStep, std::memory_order_release);
+        }
+        if (had_deferred) {
+          shutdown_complete_ = true;
+        }
+        drained_.notify_all();
+      }
+    }
+
+    const auto self_writers = local_writers();
+    auto prev = state_.fetch_or(kStopping, std::memory_order_acq_rel);
+    std::unique_lock lock(shutdown_mutex_);
+    if (prev & kStopping) {
+      if (self_writers == 0 && !in_teardown_) {
+        drained_.wait(lock, [this] {
+          return shutdown_complete_;
+        });
+      }
+      return;
+    }
+    if ((prev >> 1) != self_writers) {
+      drained_.wait(lock, [this, self_writers] {
+        return (state_.load(std::memory_order_acquire) >> 1) == self_writers;
+      });
+    }
+    auto old_appender = std::move(appender_);
+    decltype(appenders_) old_appenders;
+    if (self_writers != 0) {
+      // Keep executing callbacks alive until the outermost write returns.
+      defer_clear_appenders_ = true;
+    }
+    else if (!abandon_appenders_) {
+      old_appenders.swap(appenders_);
+    }
+    lock.unlock();
+    {
+      teardown_guard guard;
+      old_appender.reset();
+      old_appenders.clear();
+    }
+    if (self_writers == 0) {
+      lock.lock();
+      shutdown_complete_ = true;
+      drained_.notify_all();
+    }
+  }
+
+  ~logger() { shutdown(); }
 
  private:
+  // Admission and shutdown must be ordered by a single atomic operation.
+  static constexpr size_t kStopping = 1;
+  static constexpr size_t kWriterStep = 2;
+
+  static size_t &local_writers() {
+    static thread_local size_t depth = 0;
+    return depth;
+  }
+
+  // Captured objects can call shutdown() from their destructors.
+  inline static thread_local bool in_teardown_ = false;
+  struct teardown_guard {
+    bool previous = std::exchange(in_teardown_, true);
+    ~teardown_guard() { in_teardown_ = previous; }
+  };
+
+  struct writer_guard {
+    logger &owner;
+    const bool admitted;
+
+    explicit writer_guard(logger &log)
+        : owner(log),
+          admitted(
+              !(log.state_.fetch_add(kWriterStep, std::memory_order_acquire) &
+                kStopping)) {
+      if (admitted) {
+        ++local_writers();
+      }
+    }
+    writer_guard(const writer_guard &) = delete;
+    ~writer_guard() {
+      const bool outermost = admitted && (--local_writers() == 0);
+      const bool finish_deferred_shutdown = outermost && defer_clear_appenders_;
+      if (finish_deferred_shutdown) [[unlikely]] {
+        defer_clear_appenders_ = false;
+        teardown_guard guard;
+        decltype(owner.appenders_) old_appenders;
+        {
+          std::lock_guard lock(owner.shutdown_mutex_);
+          if (!owner.abandon_appenders_) {
+            old_appenders.swap(owner.appenders_);
+          }
+        }
+      }
+      auto prev =
+          owner.state_.fetch_sub(kWriterStep, std::memory_order_release);
+      if (prev & kStopping) [[unlikely]] {
+        std::lock_guard lock(owner.shutdown_mutex_);
+        if (finish_deferred_shutdown) {
+          owner.shutdown_complete_ = true;
+        }
+        owner.drained_.notify_all();
+      }
+    }
+  };
+
   logger() {
     appender_ = std::make_unique<appender>();
     appender_->enable_console(true);
@@ -197,7 +335,13 @@ class logger {
   std::chrono::system_clock::time_point init_time_{};
   std::unique_ptr<appender> appender_ = nullptr;
   std::vector<std::function<void(record_t &record)>> appenders_;
-  inline static std::atomic<bool> has_destruct_ = false;
+  std::atomic<size_t> state_{0};
+  std::mutex shutdown_mutex_;
+  std::condition_variable drained_;
+  bool shutdown_complete_ = false;
+  bool abandon_appenders_ = false;
+  // Only the thread that initiated shutdown in a callback can finish it.
+  inline static thread_local bool defer_clear_appenders_ = false;
 };
 
 template <size_t Id = 0>
@@ -293,10 +437,6 @@ inline void add_appender(std::function<void(record_t &)> fn) {
     easylog::logger<Id>::instance() +=                                  \
         easylog::record_t(tm, severity, GET_STRING(__FILE__, __LINE__)) \
             .sprintf(fmt, __VA_ARGS__);                                 \
-    if constexpr (severity == easylog::Severity::CRITICAL) {            \
-      easylog::flush<Id>();                                             \
-      std::exit(EXIT_FAILURE);                                          \
-    }                                                                   \
   }
 
 #ifndef ELOGV
@@ -320,10 +460,6 @@ inline void add_appender(std::function<void(record_t &)> fn) {
     easylog::logger<Id>::instance() +=                                  \
         easylog::record_t(tm, severity, GET_STRING(__FILE__, __LINE__)) \
             .format(prefix::format(__VA_ARGS__));                       \
-    if constexpr (severity == easylog::Severity::CRITICAL) {            \
-      easylog::flush<Id>();                                             \
-      std::exit(EXIT_FAILURE);                                          \
-    }                                                                   \
   }
 
 #if __has_include(<fmt/format.h>)
@@ -381,6 +517,9 @@ inline void add_appender(std::function<void(record_t &)> fn) {
 #endif
 #ifndef MELOG_ERROR
 #define MELOG_ERROR(id) ELOG(ERROR, id)
+#endif
+#ifndef MELOG_CRITICAL
+#define MELOG_CRITICAL(id) ELOG(CRITICAL, id)
 #endif
 #ifndef MELOG_FATAL
 #define MELOG_FATAL(id) ELOG(FATAL, id)
