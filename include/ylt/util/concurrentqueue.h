@@ -141,7 +141,7 @@ static inline thread_id_t thread_id() {
 }  // namespace details
 }  // namespace ylt::detail::moodycamel
 #elif defined(__arm__) || defined(_M_ARM) || defined(__aarch64__) || \
-    (defined(__APPLE__) && TARGET_OS_IPHONE) ||                      \
+    (defined(__APPLE__) && TARGET_OS_IPHONE) || defined(__MVS__) ||  \
     defined(MOODYCAMEL_NO_THREAD_LOCAL)
 namespace ylt::detail::moodycamel {
 namespace details {
@@ -308,7 +308,8 @@ inline thread_id_t thread_id() {
     (!defined(__GNUC__) || __GNUC__ > 4 ||                             \
      (__GNUC__ == 4 && __GNUC_MINOR__ >= 8)) &&                        \
     (!defined(__APPLE__) || !TARGET_OS_IPHONE) && !defined(__arm__) && \
-    !defined(_M_ARM) && !defined(__aarch64__)
+    !defined(_M_ARM) && !defined(__aarch64__) && !defined(__MVS__) &&  \
+    !defined(MOODYCAMEL_NO_THREAD_LOCAL)
 // Assume `thread_local` is fully supported in all other C++11
 // compilers/platforms
 #define MOODYCAMEL_CPP11_THREAD_LOCAL_SUPPORTED  // tentatively enabled for now;
@@ -495,7 +496,14 @@ struct ConcurrentQueueDefaultTraits {
 
   // How many full blocks can be expected for a single implicit producer? This
   // should reflect that number's maximum for optimal performance. Must be a
-  // power of 2.
+  // power of 2. Note: This impacts the maximum number of elements that can be
+  // enqueued by a single implicit producer when using
+  // try_enqueue/try_enqeue_bulk exclusively (which cannot allocate), since it
+  // limits the number of blocks that the producer can hold to store elements.
+  // When pre-allocating blocks for use with try-enqueueing, configure this
+  // initial size to the desired maximum number of blocks per implicit producer.
+  // Alternately, use the regular enqueue methods, which can grow the index as
+  // needed.
   static const size_t IMPLICIT_INITIAL_INDEX_SIZE = 32;
 
   // The initial size of the hash table mapping thread IDs to implicit
@@ -613,10 +621,17 @@ static inline size_t hash_thread_id(thread_id_t id) {
   static_assert(
       sizeof(thread_id_t) <= 8,
       "Expected a platform where thread IDs are at most 64-bit values");
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wuseless-cast"
+#endif
   return static_cast<size_t>(
       hash_32_or_64<sizeof(
           thread_id_converter<thread_id_t>::thread_id_hash_t)>::
           hash(thread_id_converter<thread_id_t>::prehash(id)));
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 }
 
 template <typename T>
@@ -663,10 +678,9 @@ static inline T ceil_to_pow_2(T x) {
 
 template <typename T>
 static inline void swap_relaxed(std::atomic<T>& left, std::atomic<T>& right) {
-  T temp = std::move(left.load(std::memory_order_relaxed));
-  left.store(std::move(right.load(std::memory_order_relaxed)),
-             std::memory_order_relaxed);
-  right.store(std::move(temp), std::memory_order_relaxed);
+  T temp = left.load(std::memory_order_relaxed);
+  left.store(right.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  right.store(temp, std::memory_order_relaxed);
 }
 
 template <typename T>
@@ -1277,7 +1291,10 @@ class ConcurrentQueue {
   // Does not allocate memory. Fails if not enough room to enqueue (or implicit
   // production is disabled because Traits::INITIAL_IMPLICIT_PRODUCER_HASH_SIZE
   // is 0).
-  // Thread-safe.
+  // Note: If using only try_enqueue/try_enqueue_bulk with pre-allocated blocks,
+  // configure Traits::IMPLICIT_INITIAL_INDEX_SIZE appropriately to ensure the
+  // index has sufficient capacity for the number of blocks each producer may
+  // need. Thread-safe.
   inline bool try_enqueue(T const& item) {
     MOODYCAMEL_CONSTEXPR_IF(INITIAL_IMPLICIT_PRODUCER_HASH_SIZE == 0)
     return false;
@@ -1288,7 +1305,10 @@ class ConcurrentQueue {
   // Does not allocate memory (except for one-time implicit producer).
   // Fails if not enough room to enqueue (or implicit production is
   // disabled because Traits::INITIAL_IMPLICIT_PRODUCER_HASH_SIZE is 0).
-  // Thread-safe.
+  // Note: If using only try_enqueue/try_enqueue_bulk with pre-allocated blocks,
+  // configure Traits::IMPLICIT_INITIAL_INDEX_SIZE appropriately to ensure the
+  // index has sufficient capacity for the number of blocks each producer may
+  // need. Thread-safe.
   inline bool try_enqueue(T&& item) {
     MOODYCAMEL_CONSTEXPR_IF(INITIAL_IMPLICIT_PRODUCER_HASH_SIZE == 0)
     return false;
@@ -1313,7 +1333,10 @@ class ConcurrentQueue {
   // Does not allocate memory (except for one-time implicit producer).
   // Fails if not enough room to enqueue (or implicit production is
   // disabled because Traits::INITIAL_IMPLICIT_PRODUCER_HASH_SIZE is 0).
-  // Note: Use std::make_move_iterator if the elements should be moved
+  // Note: If using only try_enqueue/try_enqueue_bulk with pre-allocated blocks,
+  // configure Traits::IMPLICIT_INITIAL_INDEX_SIZE appropriately to ensure the
+  // index has sufficient capacity for the number of blocks each producer may
+  // need. Note: Use std::make_move_iterator if the elements should be moved
   // instead of copied.
   // Thread-safe.
   template <typename It>
@@ -1716,8 +1739,7 @@ class ConcurrentQueue {
         auto refs = head->freeListRefs.load(std::memory_order_relaxed);
         if ((refs & REFS_MASK) == 0 ||
             !head->freeListRefs.compare_exchange_strong(
-                refs, refs + 1, std::memory_order_acquire,
-                std::memory_order_relaxed)) {
+                refs, refs + 1, std::memory_order_acquire)) {
           head = freeListHead.load(std::memory_order_acquire);
           continue;
         }
@@ -1784,7 +1806,7 @@ class ConcurrentQueue {
           // Hmm, the add failed, but we can only try again when the refcount
           // goes back to zero
           if (node->freeListRefs.fetch_add(SHOULD_BE_ON_FREELIST - 1,
-                                           std::memory_order_release) == 1) {
+                                           std::memory_order_acq_rel) == 1) {
             continue;
           }
         }
@@ -1874,7 +1896,7 @@ class ConcurrentQueue {
       else {
         // Increment counter
         auto prevVal =
-            elementsCompletelyDequeued.fetch_add(1, std::memory_order_release);
+            elementsCompletelyDequeued.fetch_add(1, std::memory_order_acq_rel);
         assert(prevVal < QUEUE_BLOCK_SIZE);
         return prevVal == QUEUE_BLOCK_SIZE - 1;
       }
@@ -1904,7 +1926,7 @@ class ConcurrentQueue {
       else {
         // Increment counter
         auto prevVal = elementsCompletelyDequeued.fetch_add(
-            count, std::memory_order_release);
+            count, std::memory_order_acq_rel);
         assert(prevVal + count <= QUEUE_BLOCK_SIZE);
         return prevVal + count == QUEUE_BLOCK_SIZE;
       }

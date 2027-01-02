@@ -347,6 +347,8 @@ struct ib_socket_shared_state_t
       if (wc.status != IBV_WC_SUCCESS) {
         ELOG_WARN << "rdma failed with error: " << ec.message()
                   << ", QP:" << qp_->qp_num;
+        // Leave the failed WR and all later callbacks for the error path.
+        break;
       }
       else {
         ELOG_TRACE << "rdma op success, id:" << (callback_t*)wc.wr_id
@@ -602,6 +604,9 @@ class ib_socket_t {
     if (ec) [[unlikely]] {
       co_return ec;
     }
+    if (state_->has_close_) {
+      co_return std::make_error_code(std::errc::operation_canceled);
+    }
     if (state_->channel_ == nullptr) [[unlikely]] {
       ELOG_ERROR << "channel is empty, state not correct";
       co_return std::make_error_code(std::errc::protocol_error);
@@ -635,6 +640,22 @@ class ib_socket_t {
     try {
       init_qp();
       modify_qp_to_init();
+      for (int i = 0; i < conf_.recv_buffer_cnt; ++i) {
+        auto buffer = state_->device_->get_buffer_pool()->get_buffer(gpu_id_);
+        if (!buffer) {
+          ELOG_WARN << "buffer out of limit, get recv buffer failed";
+          co_return std::make_error_code(std::errc::no_buffer_space);
+        }
+        if (auto ec =
+                state_->recv_queue_.push_recv(std::move(buffer), state_.get());
+            ec) {
+          co_return ec;
+        }
+      }
+      if (state_->recv_queue_.empty()) {
+        ELOG_WARN << "buffer out of limit, init ib_socket failed";
+        co_return std::make_error_code(std::errc::no_buffer_space);
+      }
       modify_qp_to_rtr(peer_info.qp_num, peer_info.lid,
                        (uint8_t*)peer_info.gid);
       modify_qp_to_rts();
@@ -646,47 +667,25 @@ class ib_socket_t {
     ELOG_DEBUG << "Local QP number = " << state_->qp_->qp_num;
     ELOG_DEBUG << "Local address = " << state_->device_->gid_address();
 
-    for (int i = 0; i < conf_.recv_buffer_cnt; ++i) {
-      auto buffer = state_->device_->get_buffer_pool()->get_buffer(gpu_id_);
-      if (!buffer) {
-        ELOG_WARN << "buffer out of limit, get send buffer failed";
-        co_return std::make_error_code(std::errc::no_buffer_space);
-      }
-      if (auto ec =
-              state_->recv_queue_.push_recv(std::move(buffer), state_.get());
-          ec) {
-        co_return ec;
-      }
-    }
-    if (state_->recv_queue_.empty()) {
-      ELOG_WARN << "buffer out of limit, init ib_socket failed";
-      co_return std::make_error_code(std::errc::no_buffer_space);
-    }
-
     peer_info.qp_num = state_->qp_->qp_num;
     peer_info.lid = state_->device_->attr().lid;
     peer_info.buffer_size = buffer_pool()->buffer_size();
     memcpy(peer_info.gid, &state_->device_->gid(), sizeof(peer_info.gid));
     struct_pack::serialize_to((char*)buffer, sz, peer_info);
-    coro_io::async_write(state_->soc_, asio::buffer(buffer))
-        .start([state = state_](auto&& ec) {
-          try {
-            if (!ec.value().first) {
-              std::error_code ec;
-              state->soc_.shutdown(asio::ip::tcp::socket::shutdown_both, ec);
-              state->soc_.close(ec);
-              return;
-            }
-            ELOG_WARN << "rdma connection failed by exception:"
-                      << ec.value().first.message()
-                      << ", QP:" << state->qp_->qp_num;
-          } catch (const std::exception& e) {
-            ELOG_WARN << "rdma connection failed by exception:" << e.what()
-                      << ", QP:" << state->qp_->qp_num;
-          }
-          state->close();
-        });
-    co_return std::error_code{};
+    // Keep the handshake buffer alive until the entire reply has been sent.
+    auto [write_ec, written] =
+        co_await coro_io::async_write(state_->soc_, asio::buffer(buffer));
+    std::error_code ignored;
+    state_->soc_.shutdown(asio::ip::tcp::socket::shutdown_both, ignored);
+    state_->soc_.close(ignored);
+    if (write_ec) {
+      state_->peer_close_ = true;
+      close();
+    }
+    else if (state_->has_close_) {
+      co_return std::make_error_code(std::errc::operation_canceled);
+    }
+    co_return write_ec;
   }
   void prepare_accpet(asio::ip::tcp::socket soc) noexcept {
     state_->soc_ = std::move(soc);
@@ -716,6 +715,9 @@ class ib_socket_t {
       struct_pack::get_type_code<ib_socket_t::ib_socket_info>() % 256;
 
   async_simple::coro::Lazy<std::error_code> connect_impl() noexcept {
+    if (state_->has_close_) {
+      co_return std::make_error_code(std::errc::operation_canceled);
+    }
     try {
       init_qp();
       modify_qp_to_init();
@@ -749,6 +751,9 @@ class ib_socket_t {
           co_await coro_io::async_write(state_->soc_, asio::buffer(buffer));
       if (ec) {
         co_return std::move(ec);
+      }
+      if (state_->has_close_) {
+        co_return std::make_error_code(std::errc::operation_canceled);
       }
       std::tie(ec, len) =
           co_await coro_io::async_read(state_->soc_, asio::buffer(buffer));
@@ -897,6 +902,9 @@ class ib_socket_t {
     if (conf_.device == nullptr) {
       conf_.device = coro_io::get_global_ib_device();
     }
+    if (!conf_.device) {
+      throw std::system_error(std::make_error_code(std::errc::no_such_device));
+    }
     gpu_id_ = conf_.device->get_buffer_pool()->get_config().gpu_id;
     ELOG_INFO << "device name: " << conf_.device->name();
     conf_.recv_buffer_cnt = std::max<uint32_t>(conf_.recv_buffer_cnt, 1);
@@ -999,9 +1007,10 @@ class ib_socket_t {
     if (qp_init_attr.cap.max_inline_data == 0 &&
         conf_.cap.max_inline_data != 0) {
       get_device()->set_support_inline_data(false);
-      state_->max_inline_send_limit_ = 0;
-      conf_.cap.max_inline_data = 0;
     }
+    conf_.cap.max_inline_data =
+        std::min(conf_.cap.max_inline_data, qp_init_attr.cap.max_inline_data);
+    state_->max_inline_send_limit_ = conf_.cap.max_inline_data;
     state_->qp_.reset(qp);
   }
 
@@ -1058,7 +1067,7 @@ class ib_socket_t {
                 IBV_QP_RQ_PSN | IBV_QP_MAX_DEST_RD_ATOMIC |
                 IBV_QP_MIN_RNR_TIMER;
     if (auto ec = ibv_modify_qp(state_->qp_.get(), &attr, flags); ec) {
-      auto err_code = std::make_error_code(std::errc{errno});
+      auto err_code = std::make_error_code(std::errc{std::abs(ec)});
       ELOG_ERROR << "modify qp to rtr failed: " << err_code.message()
                  << ", QP=" << state_->qp_->qp_num;
       throw std::system_error(err_code);
@@ -1076,7 +1085,7 @@ class ib_socket_t {
     int flags = IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT |
                 IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC;
     if (auto ec = ibv_modify_qp(state_->qp_.get(), &attr, flags); ec != 0) {
-      auto err_code = std::make_error_code(std::errc{errno});
+      auto err_code = std::make_error_code(std::errc{std::abs(ec)});
       ELOG_ERROR << "modify qp to rts failed: " << err_code.message()
                  << ", QP=" << state_->qp_->qp_num;
       throw std::system_error(err_code);
@@ -1084,6 +1093,10 @@ class ib_socket_t {
   }
 
   void init_fd() {
+    if (state_->has_close_) {
+      throw std::system_error(
+          std::make_error_code(std::errc::operation_canceled));
+    }
     int r = ibv_req_notify_cq(state_->cq_.get(), 0);
     if (r) {
       auto err_code = std::make_error_code(std::errc{r});
@@ -1118,10 +1131,9 @@ class ib_socket_t {
                      << ", QP:" << self->qp_->qp_num;
         }
 
-        if (self->has_close_) {
-          // The socket is being closed locally, stop re-arming the wait on the
-          // released completion channel and report cancellation instead of
-          // the spurious bad_descriptor that the released descriptor yields.
+        // Drain queued sends and the shutdown marker until close_impl releases
+        // the fd or cancel() aborts the wait while the fd is still open.
+        if (!self->fd_->is_open() || ec == asio::error::operation_aborted) {
           ec = std::make_error_code(std::errc::operation_canceled);
         }
 
