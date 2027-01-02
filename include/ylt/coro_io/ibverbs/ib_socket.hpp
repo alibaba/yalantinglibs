@@ -715,6 +715,9 @@ class ib_socket_t {
       struct_pack::get_type_code<ib_socket_t::ib_socket_info>() % 256;
 
   async_simple::coro::Lazy<std::error_code> connect_impl() noexcept {
+    if (state_->has_close_) {
+      co_return std::make_error_code(std::errc::operation_canceled);
+    }
     try {
       init_qp();
       modify_qp_to_init();
@@ -748,6 +751,9 @@ class ib_socket_t {
           co_await coro_io::async_write(state_->soc_, asio::buffer(buffer));
       if (ec) {
         co_return std::move(ec);
+      }
+      if (state_->has_close_) {
+        co_return std::make_error_code(std::errc::operation_canceled);
       }
       std::tie(ec, len) =
           co_await coro_io::async_read(state_->soc_, asio::buffer(buffer));
@@ -1125,10 +1131,9 @@ class ib_socket_t {
                      << ", QP:" << self->qp_->qp_num;
         }
 
-        // A local close still needs completions for queued sends and the
-        // shutdown marker. Stop re-arming only after close_impl releases the
-        // fd.
-        if (!self->fd_->is_open()) {
+        // Drain queued sends and the shutdown marker until close_impl releases
+        // the fd or cancel() aborts the wait while the fd is still open.
+        if (!self->fd_->is_open() || ec == asio::error::operation_aborted) {
           ec = std::make_error_code(std::errc::operation_canceled);
         }
 

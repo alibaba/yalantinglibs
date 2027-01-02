@@ -244,6 +244,79 @@ TEST_CASE("close during the accept handshake reply cancels accept") {
   CHECK(ctx.stopped());
 }
 
+TEST_CASE("close during the connect handshake cancels connect") {
+  using tcp = asio::ip::tcp;
+  asio::io_context ctx;
+  coro_io::ExecutorWrapper<> executor(ctx.get_executor());
+  tcp::acceptor acceptor(ctx, {asio::ip::address_v4::loopback(), 0});
+  coro_io::ib_socket_t client(&executor);
+  auto* state = client.get_raw_state();
+  std::optional<std::error_code> connect_ec;
+  auto start_handshake = [&] {
+    client.connect_impl().start([&](auto&& result) {
+      connect_ec = result.value();
+    });
+  };
+
+  state->soc_.async_connect(acceptor.local_endpoint(), [&](std::error_code ec) {
+    REQUIRE_FALSE(ec);
+    SUBCASE("close before QP initialization") {
+      client.close();
+      start_handshake();
+      CHECK(state->qp_ == nullptr);
+    }
+    SUBCASE("close before the handshake write completion runs") {
+      start_handshake();
+      REQUIRE_FALSE(connect_ec.has_value());
+      client.close();
+    }
+  });
+  ctx.run_for(std::chrono::seconds{10});
+  REQUIRE(connect_ec.has_value());
+  CHECK_MESSAGE(*connect_ec == std::errc::operation_canceled,
+                connect_ec->message());
+  CHECK(ctx.stopped());
+}
+
+TEST_CASE("cancel on an open socket cancels a pending read") {
+  using tcp = asio::ip::tcp;
+  using clock = std::chrono::steady_clock;
+  asio::io_context ctx;
+  coro_io::ExecutorWrapper<> executor(ctx.get_executor());
+  tcp::acceptor acceptor(ctx, {asio::ip::address_v4::loopback(), 0});
+  std::array endpoints{acceptor.local_endpoint()};
+  coro_io::ib_socket_t server(&executor), client(&executor);
+  std::optional<std::error_code> accept_ec, connect_ec, read_ec;
+
+  coro_io::async_accept(acceptor, server).start([&](auto&& result) {
+    accept_ec = result.value();
+  });
+  client.connect(endpoints).start([&](auto&& result) {
+    connect_ec = result.value();
+  });
+  const auto deadline = clock::now() + std::chrono::seconds{10};
+  while (!accept_ec || !connect_ec) {
+    REQUIRE(ctx.run_one_for(deadline - clock::now()) == 1);
+  }
+  REQUIRE_FALSE(*accept_ec);
+  REQUIRE_FALSE(*connect_ec);
+
+  test_read(server, 1).start([&](auto&& result) {
+    read_ec = result.value();
+  });
+  // Run the read on the socket's executor while the peer stays idle.
+  ctx.poll();
+  REQUIRE(server.is_open());
+  REQUIRE_FALSE(read_ec.has_value());
+  server.cancel();
+  client.cancel();
+
+  ctx.run_for(deadline - clock::now());
+  REQUIRE(read_ec.has_value());
+  CHECK_MESSAGE(*read_ec == std::errc::operation_canceled, read_ec->message());
+  CHECK(ctx.stopped());
+}
+
 TEST_CASE_FIXTURE(echo_fixture, "test socket close") {
   ELOG_INFO << "start test socket close";
   auto result = async_simple::coro::syncAwait(collectAll(
